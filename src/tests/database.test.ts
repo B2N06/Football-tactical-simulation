@@ -31,7 +31,10 @@ describe('SQLite 持久化', () => {
     expect(() => first.getMatchBundle('missing')).toThrow('不存在')
     const reopened = new TacticalDatabase(path); await reopened.init()
     expect(reopened.listMatches()).toHaveLength(1)
+    expect(reopened.listMatches()).toHaveLength(1)
     expect(reopened.summary().matches).toBe(1)
+    expect(reopened.listScenarios()).toEqual([])
+    reopened.deleteScenario('missing')
   })
 
   it('按提供商和重叠球员返回相关历史比赛', async () => {

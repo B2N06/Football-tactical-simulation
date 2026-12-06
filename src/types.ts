@@ -382,6 +382,8 @@ export interface DesktopApi {
   testFootballData(token: string): Promise<{ ok: boolean; message: string }>
   saveFootballDataToken(token: string): Promise<{ ok: boolean; message: string }>
   saveScenario(scenario: TacticalScenario): Promise<{ ok: boolean }>
+  listScenarios?(): Promise<TacticalScenario[]>
+  deleteScenario?(id: string): Promise<{ ok: boolean }>
   exportResult(format: 'json' | 'csv' | 'pdf', comparison: SimulationComparison): Promise<{ ok: boolean; path?: string }>
   backupDatabase(): Promise<{ ok: boolean; path?: string }>
   getAppInfo(): Promise<{ version: string; databasePath: string; platform: string }>

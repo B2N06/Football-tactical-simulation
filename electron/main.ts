@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { TacticalDatabase } from './database'
 import { ImportService } from './importer'
 import { createDemoScenario } from '../src/engine/demo'
+import { comparisonCsv, comparisonReportHtml } from '../src/platform/browserExport'
 import { validateScenario } from '../src/engine/simulation'
 import { fetchStatsBombOpenMatch } from '../src/providers/statsbomb'
 import { fetchFootballDataMatch, testFootballData } from '../src/providers/footballData'
@@ -85,6 +86,8 @@ function registerIpc(): void {
     return { ok: true, message: '3 场球队级合成示例已写入本地数据库。', summary: database.summary() }
   })
   ipcMain.handle('scenario:save', (_event, scenario: TacticalScenario) => { validateScenario(scenario); database.saveScenario(scenario); return { ok: true } })
+  ipcMain.handle('scenario:list', () => database.listScenarios())
+  ipcMain.handle('scenario:delete', (_event, id: string) => { database.deleteScenario(String(id).slice(0, 200)); return { ok: true } })
   ipcMain.handle('import:preview', async () => {
     const result = await dialog.showOpenDialog(mainWindow!, { title: '选择足球比赛数据', properties: ['openFile'], filters: [
       { name: '支持的数据文件', extensions: ['json', 'csv', 'zip', 'png', 'jpg', 'jpeg'] }, { name: '所有文件', extensions: ['*'] }
@@ -124,19 +127,13 @@ function registerIpc(): void {
   ipcMain.handle('app:info', () => ({ version: app.getVersion(), databasePath: database.path, platform: `${process.platform} ${process.arch}` }))
 }
 
-function escapeHtml(value: string): string { return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!) }
-
 async function exportComparison(format: 'json' | 'csv' | 'pdf', comparison: SimulationComparison): Promise<{ ok: boolean; path?: string }> {
   const result = await dialog.showSaveDialog(mainWindow!, { title: '导出推演结果', defaultPath: `tactical-comparison-${Date.now()}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] })
   if (result.canceled || !result.filePath) return { ok: false }
   if (format === 'json') await writeFile(result.filePath, JSON.stringify(comparison, null, 2), 'utf8')
-  else if (format === 'csv') {
-    const keys = Object.keys(comparison.deltas) as Array<keyof typeof comparison.deltas>
-    const text = ['metric,baseline,modified,delta', ...keys.map(key => `${key},${comparison.baseline.metrics[key]},${comparison.modified.metrics[key]},${comparison.deltas[key]}`)].join('\n')
-    await writeFile(result.filePath, text, 'utf8')
-  } else {
-    const rows = Object.entries(comparison.deltas).map(([key, delta]) => `<tr><td>${escapeHtml(key)}</td><td>${comparison.baseline.metrics[key as keyof typeof comparison.deltas].toFixed(3)}</td><td>${comparison.modified.metrics[key as keyof typeof comparison.deltas].toFixed(3)}</td><td>${Number(delta) >= 0 ? '+' : ''}${Number(delta).toFixed(3)}</td></tr>`).join('')
-    const html = `<!doctype html><meta charset="utf-8"><style>body{font:14px Arial;color:#13231c;padding:42px}h1{color:#087552}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd8d1;padding:10px;text-align:left}.note{margin-top:28px;color:#647069}</style><h1>Football Tactical Simulation</h1><h2>战术推演对比报告</h2><p>生成时间：${new Date().toLocaleString('zh-CN')}</p><table><thead><tr><th>指标</th><th>基准</th><th>修改后</th><th>变化</th></tr></thead><tbody>${rows}</tbody></table><p class="note">本报告为概率分析，不构成对真实比赛结果的预测。核心计算未使用 AI。</p>`
+  else if (format === 'csv') await writeFile(result.filePath, comparisonCsv(comparison), 'utf8')
+  else {
+    const html = comparisonReportHtml(comparison)
     const reportWindow = new BrowserWindow({ show: false, webPreferences: { sandbox: true, nodeIntegration: false } })
     await reportWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
     const pdf = await reportWindow.webContents.printToPDF({ printBackground: true, pageSize: 'A4' })
@@ -149,7 +146,7 @@ async function exportComparison(format: 'json' | 'csv' | 'pdf', comparison: Simu
 async function createWindow(): Promise<void> {
   const smokeTest = process.env.FTS_SMOKE_TEST === '1'
   mainWindow = new BrowserWindow({
-    width: 1480, height: 920, minWidth: 1120, minHeight: 720, backgroundColor: '#071a15',
+    width: 1480, height: 920, minWidth: 1120, minHeight: 720, backgroundColor: '#F4F0E8',
     title: 'Football Tactical Simulation', show: false,
     webPreferences: { preload: join(__dirname, '../preload/preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   })

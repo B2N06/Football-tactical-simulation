@@ -85,6 +85,16 @@ export class TacticalDatabase {
     this.persist()
   }
 
+  listScenarios(): TacticalScenario[] {
+    const result = this.db.exec('SELECT scenario_json FROM scenarios ORDER BY updated_at DESC')
+    return (result[0]?.values ?? []).map(row => JSON.parse(String(row[0])) as TacticalScenario)
+  }
+
+  deleteScenario(id: string): void {
+    this.db.run('DELETE FROM scenarios WHERE id = ?', [id])
+    this.persist()
+  }
+
   summary(): DatabaseSummary {
     const rows = this.db.exec('SELECT event_count, frame_count, imported_at, bundle_json FROM matches')[0]?.values ?? []
     const teamIds = new Set<string>(), playerIds = new Set<string>()

@@ -2,10 +2,14 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Pitch } from './components/Pitch'
 import { MetricCard } from './components/MetricCard'
 import { MatchAnalysisPage } from './components/MatchAnalysisPage'
+import { RadarChart } from './components/RadarChart'
+import GalleryChrome, { CinemaSlate, applyFootballTheme, readSavedTheme, type AtlasTheme } from './components/GalleryChrome'
 import { createDemoScenario } from './engine/demo'
+import { applyFormationToSide, FORMATION_PRESETS, STARTING_BALL_PRESETS, startingBallForPreset, type FormationId } from './engine/formations'
 import { createScenarioFromBundles } from './engine/history'
 import { getPlayerSide } from './engine/scenario'
 import { getGoalkeepingAttributes, getPlayerInstructionPreset } from './engine/playerInstructions'
+import { analyzeComparison, buildHeatmapGrid } from './engine/resultAnalytics'
 import { buildComparisonVerdict, presentComparisonMetrics } from './engine/resultPresentation'
 import { describePlayerChanges, summarizeScenarioChanges, type ScenarioChangeSummary } from './engine/scenarioDiff'
 import type { DatabaseSummary, ImportPreview, PlayerTacticalProfile, SimulationAction, SimulationComparison, StoredMatchSummary, TacticalScenario, TeamSide, Vec2 } from './types'
@@ -21,19 +25,19 @@ const nav: Array<{ id: Page; label: string }> = [
 const emptySummary: DatabaseSummary = { matches: 0, teams: 0, players: 0, events: 0, frames: 0, scenarios: 0 }
 const clone = <T,>(value: T): T => structuredClone(value)
 const percent = (value: number) => `${(value * 100).toFixed(1)}%`
-const signed = (value: number, scale = 100) => `${value >= 0 ? '+' : ''}${(value * scale).toFixed(1)}${scale === 100 ? '%' : ''}`
-const attributeLabels: Record<keyof PlayerTacticalProfile['attributes'], string> = { passing:'传球', firstTouch:'停球', dribbling:'盘带', shooting:'射门', pace:'速度', stamina:'耐力', decisions:'决策', vision:'视野' }
+const attributeLabels: Record<keyof PlayerTacticalProfile['attributes'], string> = { passing: '传球', firstTouch: '停球', dribbling: '盘带', shooting: '射门', pace: '速度', stamina: '耐力', decisions: '决策', vision: '视野' }
 const actionLabels: Record<SimulationAction['kind'], string> = { pass: '传球', carry: '带球', shot: '射门', duel: '对抗', pressure: '压迫', turnover: '丢失球权', recovery: '夺回球权' }
 const TeamAnalysisPage = lazy(() => import('./components/TeamAnalysisPage').then(module => ({ default: module.TeamAnalysisPage })))
 
 function Slider({ label, value, onChange, hint, onEditStart, onEditEnd }: { label: string; value: number; onChange: (value: number) => void; hint?: string; onEditStart?: () => void; onEditEnd?: () => void }) {
-  return <label className="slider-field"><span>{label}<b>{value}</b></span><input type="range" min="0" max="100" value={value} onPointerDown={onEditStart} onPointerUp={onEditEnd} onPointerCancel={onEditEnd} onKeyDown={onEditStart} onKeyUp={onEditEnd} onChange={event => onChange(Number(event.target.value))}/>{hint && <small>{hint}</small>}</label>
+  return <label className="slider-field"><span>{label}<b>{value}</b></span><input type="range" min="0" max="100" value={value} onPointerDown={onEditStart} onPointerUp={onEditEnd} onPointerCancel={onEditEnd} onKeyDown={onEditStart} onKeyUp={onEditEnd} onChange={event => onChange(Number(event.target.value))} />{hint && <small>{hint}</small>}</label>
 }
 
 function App() {
   const [page, setPage] = useState<Page>('data')
   const [summary, setSummary] = useState<DatabaseSummary>(emptySummary)
   const [matches, setMatches] = useState<StoredMatchSummary[]>([])
+  const [savedScenarios, setSavedScenarios] = useState<TacticalScenario[]>([])
   const [baseline, setBaseline] = useState<TacticalScenario>(() => createDemoScenario())
   const [scenario, setScenarioState] = useState<TacticalScenario>(() => clone(createDemoScenario()))
   const scenarioLoadRef = useRef(0)
@@ -61,6 +65,16 @@ function App() {
   const [footballDataToken, setFootballDataToken] = useState('')
   const [footballDataMatchId, setFootballDataMatchId] = useState('')
   const [appInfo, setAppInfo] = useState({ version: '0.7.0', databasePath: '正在读取…', platform: 'Windows x64' })
+  const [theme, setTheme] = useState<AtlasTheme>(() => readSavedTheme())
+  const [frogSignal, setFrogSignal] = useState(0)
+
+  useEffect(() => { applyFootballTheme(theme) }, [theme])
+  const toggleTheme = () => {
+    const next: AtlasTheme = theme === 'ink' ? 'paper' : 'ink'
+    setTheme(next)
+    try { window.localStorage?.setItem('mossnyx-theme', next) } catch { /* ignore storage error */ }
+  }
+
   const workerRef = useRef<Worker | null>(null)
   const actionPendingRef = useRef(false)
   const undoStackRef = useRef<TacticalScenario[]>([])
@@ -75,14 +89,23 @@ function App() {
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
     const element = pageRef.current
     if (!element?.animate || element.matches(':focus-within')) return
-    const animation = element.animate([{ opacity: .4, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 280, easing: 'cubic-bezier(.16,1,.3,1)' })
+    const animation = element.animate(
+      [{ opacity: .4, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }],
+      { duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+    )
     return () => animation.cancel()
   }, [page])
 
   const refreshData = async () => {
     if (!window.footballApi) throw new Error('桌面安全桥接不可用，请重新启动或重新安装应用。')
-    const [nextSummary, nextMatches] = await Promise.all([window.footballApi.getDatabaseSummary(), window.footballApi.listMatches()])
-    setSummary(nextSummary); setMatches(nextMatches)
+    const [nextSummary, nextMatches, nextScenarios] = await Promise.all([
+      window.footballApi.getDatabaseSummary(),
+      window.footballApi.listMatches(),
+      window.footballApi.listScenarios?.() ?? Promise.resolve([]),
+    ])
+    setSummary(nextSummary)
+    setMatches(nextMatches)
+    setSavedScenarios(nextScenarios)
   }
   useEffect(() => {
     if (!window.footballApi) {
@@ -120,9 +143,19 @@ function App() {
     if (editStartRef.current && JSON.stringify(editStartRef.current) !== JSON.stringify(current)) pushHistory(editStartRef.current)
     editStartRef.current = null
   }
-  const updatePlayer = (changes: Partial<PlayerTacticalProfile>) => changeScenario(current => ({ ...current,
-    home: current.home.map(player => player.playerId === selectedId ? { ...player, ...changes } : player),
-    away: current.away.map(player => player.playerId === selectedId ? { ...player, ...changes } : player)
+  const mergePlayerChanges = (player: PlayerTacticalProfile, changes: Partial<PlayerTacticalProfile>): PlayerTacticalProfile => {
+    const updated = { ...player, ...changes }
+    if (changes.role !== undefined) {
+      const preset = getPlayerInstructionPreset(updated)
+      if (!preset.duties.includes(updated.duty)) updated.duty = preset.duties[0]
+      if (!preset.runPatterns.includes(updated.runPattern)) updated.runPattern = preset.runPatterns[0]
+    }
+    return updated
+  }
+  const updatePlayer = (changes: Partial<PlayerTacticalProfile>) => changeScenario(current => ({
+    ...current,
+    home: current.home.map(player => player.playerId === selectedId ? mergePlayerChanges(player, changes) : player),
+    away: current.away.map(player => player.playerId === selectedId ? mergePlayerChanges(player, changes) : player),
   }), !editStartRef.current)
   const selectPlayer = (id: string) => { setSelectedId(id); setSide(getPlayerSide(scenario, id)) }
   const selectTeam = (nextSide: TeamSide) => { setSide(nextSide); setSelectedId(scenario[nextSide][0].playerId) }
@@ -133,6 +166,33 @@ function App() {
   }
   const updateTeamTactics = (key: 'homeTactics' | 'awayTactics', field: string, value: number | string) => changeScenario(current => ({ ...current, [key]: { ...current[key], [field]: value } }), !editStartRef.current)
   const renameScenario = (name: string) => changeScenario(current => ({ ...current, name }), !editStartRef.current)
+  const applyFormation = (formation: FormationId) => changeScenario(current => ({
+    ...current,
+    [side]: applyFormationToSide(current[side], side, formation),
+  }))
+  const changePossession = (nextSide: TeamSide) => changeScenario(current => ({
+    ...current,
+    possession: nextSide,
+    startingBall: startingBallForPreset('build-up', nextSide),
+  }))
+  const moveStartingBall = (startingBall: Vec2) => changeScenario(current => ({ ...current, startingBall }), !editStartRef.current)
+  const loadSavedScenario = (saved: TacticalScenario) => {
+    const next = clone(saved)
+    undoStackRef.current = []; redoStackRef.current = []; editStartRef.current = null; setHistoryVersion(value => value + 1)
+    setBaseline(clone(next)); setScenario(clone(next)); setSelectedId(next.home[0].playerId); setSide('home')
+    setComparison(null); setComparisonScenario(null); setPage('tactics')
+    setNotice({ kind: 'ok', text: `已载入已存方案“${next.name}”。` })
+  }
+  const removeSavedScenario = async (saved: TacticalScenario) => {
+    if (!window.footballApi?.deleteScenario) return
+    try {
+      await window.footballApi.deleteScenario(saved.id)
+      await refreshData()
+      setNotice({ kind: 'ok', text: `已删除保存方案“${saved.name}”。` })
+    } catch (error) {
+      setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+    }
+  }
   const undoScenario = () => {
     const previous = undoStackRef.current.pop()
     if (!previous) return
@@ -197,7 +257,7 @@ function App() {
     setNotice(null); setRunning(true); setSimulationProgress({ value: 0, phase: '正在计算基准方案' })
     try {
       const worker = new Worker(new URL('./engine/simulation.worker.ts', import.meta.url), { type: 'module' })
-      const baselineForRun = { ...baseline, iterations: scenario.iterations, seed: scenario.seed, maxActions: scenario.maxActions }
+      const baselineForRun = { ...baseline, iterations: scenario.iterations, seed: scenario.seed, maxActions: scenario.maxActions, possession: scenario.possession, startingBall: scenario.startingBall }
       workerRef.current = worker
       worker.onmessage = event => {
         if (event.data.type === 'progress') {
@@ -205,7 +265,15 @@ function App() {
           return
         }
         setRunning(false); workerRef.current = null; worker.terminate()
-        if (event.data.ok) { setComparison(event.data.result); setComparisonScenario(clone(scenario)); setReplayStep(0); void window.footballApi.saveScenario(scenario).catch(() => setNotice({ kind: 'info', text: '推演已完成，但方案保存失败；结果仍可导出。' })); setNotice({ kind: 'ok', text: `已完成 ${scenario.iterations.toLocaleString()} × 2 次独立进攻回合推演。` }) }
+        if (event.data.ok) {
+          setComparison(event.data.result)
+          setComparisonScenario(clone(scenario))
+          setReplayStep(0)
+          void window.footballApi.saveScenario(scenario)
+            .then(() => refreshData().catch(() => undefined))
+            .catch(() => setNotice({ kind: 'info', text: '推演已完成，但方案保存失败；结果仍可导出。' }))
+          setNotice({ kind: 'ok', text: `已完成 ${scenario.iterations.toLocaleString()} × 2 次独立进攻回合推演。` })
+        }
         else setNotice({ kind: 'error', text: event.data.error })
       }
       worker.onerror = event => { setRunning(false); workerRef.current = null; worker.terminate(); setNotice({ kind: 'error', text: event.message || '后台推演失败' }) }
@@ -216,59 +284,69 @@ function App() {
     }
   }
 
-  return <div className="app-shell">
-    <aside className="sidebar">
-      <div className="brand"><a href="https://mossnyx.xyz/" aria-label="返回 Mossnyx 主站"><img src="./brand/lockup.svg" alt="mossnyx" width="168" height="39"/></a><div><strong>Football.</strong><small>TACTICAL WORKSPACE</small></div></div>
-      <div className="workspace-label">工作空间</div>
-      <nav aria-label="主导航">{nav.map((item, index) => <button key={item.id} className={page === item.id ? 'is-active' : ''} aria-current={page === item.id ? 'page' : undefined} onClick={() => setPage(item.id)}><small aria-hidden="true">{String(index + 1).padStart(2, '0')}</small><span>{item.label}</span>{item.id === 'simulation' && comparison && <em aria-label="有新的推演结果"/>}</button>)}</nav>
-      <div className="sidebar__source"><span className="pulse-dot"/><div><strong>离线核心已就绪</strong><small>AI 未启用 · 本地计算</small></div></div>
-      <div className="sidebar__foot">v{appInfo.version}<span>概率分析引擎</span></div>
-    </aside>
-    <main className="main-area">
-      <header className="topbar"><div><p>MOSSNYX / FOOTBALL LAB</p><h1>{nav.find(item => item.id === page)?.label}</h1></div><div className="topbar__actions"><span className="confidence-pill"><i/>概率分析 · 本地计算</span><button className="text-button" onClick={() => setPage('settings')}>设置</button></div></header>
-      {notice && <div className={`notice notice--${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'} aria-live={notice.kind === 'error' ? 'assertive' : 'polite'}><span>{notice.kind === 'ok' ? '✓' : notice.kind === 'info' ? 'i' : '!'}</span>{notice.text}<button aria-label="关闭提示" onClick={() => setNotice(null)}>×</button></div>}
-      {scenarioLoading && <div className="notice notice--info" role="status"><span className="spinner"/>正在读取比赛并生成校准方案…<button onClick={cancelScenarioLoad}>取消方案加载</button></div>}
-      <WorkflowGuide page={page} setPage={setPage} hasData={summary.matches > 0} changes={scenarioChanges} hasResult={Boolean(comparison)}/>
-      <section ref={pageRef} className={`page-content ${page === 'tactics' ? 'page-content--editor' : ''}`}>
-        {page === 'data' && <DataCenter summary={summary} matches={matches} preview={preview} setPreview={setPreview} statsBombId={statsBombId} setStatsBombId={setStatsBombId} footballDataToken={footballDataToken} setFootballDataToken={setFootballDataToken} footballDataMatchId={footballDataMatchId} setFootballDataMatchId={setFootballDataMatchId} act={act} onCreateScenario={createScenarioFromMatch}/>}
-        {page === 'analysis' && <MatchAnalysisPage matches={matches}/>}
-        {page === 'team' && <Suspense fallback={<div className="page-loading"><span className="spinner"/><div><b>正在打开球队分析</b><small>载入分析模块与本地比赛索引</small></div></div>}><TeamAnalysisPage matches={matches} onCreateScenario={createScenarioFromMatch}/></Suspense>}
-        {page === 'players' && <PlayerProfiles scenario={scenario} selectedId={selectedId} setSelectedId={selectPlayer} setPage={setPage}/>}
-        {page === 'tactics' && <TacticsEditor scenario={scenario} baseline={baseline} changeSummary={scenarioChanges} selected={selected} selectedId={selectedId} side={side} onTeamChange={selectTeam} onSelectPlayer={selectPlayer}
-          updatePlayer={updatePlayer} movePlayer={movePlayer} updateTeamTactics={updateTeamTactics} onRename={renameScenario} setPage={setPage} onReset={resetScenario}
-          onUndo={undoScenario} onRedo={redoScenario} canUndo={undoStackRef.current.length > 0} canRedo={redoStackRef.current.length > 0} historyVersion={historyVersion}
-          onSave={() => void saveCurrentScenario()} onContinuousEditStart={beginContinuousEdit} onContinuousEditEnd={endContinuousEdit}/>}
-        {page === 'simulation' && <SimulationLab
-          scenario={scenario}
-          changeSummary={scenarioChanges}
-          setPage={setPage}
-          setScenario={setScenario}
-          comparison={comparison}
-          comparisonScenario={comparisonScenario}
-          comparisonChanges={comparisonChanges}
-          comparisonIsStale={comparisonIsStale}
-          running={running}
-          isBrowser={appInfo.platform === 'Browser'}
-          progress={simulationProgress}
-          runSimulation={runSimulation}
-          cancel={() => {
-            workerRef.current?.terminate()
-            workerRef.current = null
-            setRunning(false)
-            setSimulationProgress({ value: 0, phase: '已取消' })
-            setNotice({ kind: 'info', text: '推演已取消，上一轮结果仍然保留。' })
-          }}
-          replayActions={replayActions}
-          replayMode={replayMode}
-          setReplayMode={setReplayMode}
-          replayStep={replayStep}
-          setReplayStep={setReplayStep}
-          exportResult={(format) => comparison && act(() => window.footballApi.exportResult(format, comparison).then(result => ({ message: result.ok ? `已导出到 ${result.path}` : '已取消导出。' })))}
-        />}
-        {page === 'settings' && <Settings appInfo={appInfo} summary={summary} onBackup={() => act(() => window.footballApi.backupDatabase().then(result => ({ message: result.ok ? `备份已保存到 ${result.path}` : '已取消备份。' })))}/>}
-      </section>
-    </main>
-  </div>
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand"><a href="https://mossnyx.xyz/" aria-label="返回 Mossnyx 主站"><img src="./brand/lockup.svg" alt="mossnyx" width="168" height="39" /></a><div><strong>Football.</strong><small>TACTICAL WORKSPACE</small></div></div>
+        <div className="workspace-label">工作空间</div>
+        <nav aria-label="主导航">{nav.map((item, index) => <button key={item.id} className={page === item.id ? 'is-active' : ''} aria-current={page === item.id ? 'page' : undefined} onClick={() => setPage(item.id)}><small aria-hidden="true">{String(index + 1).padStart(2, '0')}</small><span>{item.label}</span>{item.id === 'simulation' && comparison && <em aria-label="有新的推演结果" />}</button>)}</nav>
+        <div className="sidebar__source"><span className="pulse-dot" /><div><strong>离线核心已就绪</strong><small>本地计算 · 无云端模型</small></div></div>
+        <div className="sidebar__foot">v{appInfo.version}<span>概率分析引擎</span></div>
+      </aside>
+      <main className="main-area">
+        <header className="topbar">
+          <div><p>MOSSNYX / FOOTBALL LAB</p><h1>{nav.find(item => item.id === page)?.label}</h1></div>
+          <div className="topbar__actions">
+            <span className="confidence-pill"><i />概率分析 · 本地计算</span>
+            <button className="text-button" onClick={() => setPage('settings')}>设置</button>
+            <CinemaSlate onTripleTrigger={() => setFrogSignal(n => n + 1)} />
+          </div>
+        </header>
+        {notice && <div className={`notice notice--${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'} aria-live={notice.kind === 'error' ? 'assertive' : 'polite'}><span>{notice.kind === 'ok' ? '✓' : notice.kind === 'info' ? 'i' : '!'}</span>{notice.text}<button aria-label="关闭提示" onClick={() => setNotice(null)}>×</button></div>}
+        {scenarioLoading && <div className="notice notice--info" role="status"><span className="spinner" />正在读取比赛并生成校准方案…<button onClick={cancelScenarioLoad}>取消方案加载</button></div>}
+        <WorkflowGuide page={page} setPage={setPage} hasData={summary.matches > 0} changes={scenarioChanges} hasResult={Boolean(comparison)} />
+        <section ref={pageRef} className={`page-content ${page === 'tactics' ? 'page-content--editor' : ''}`}>
+          {page === 'data' && <DataCenter summary={summary} matches={matches} savedScenarios={savedScenarios} preview={preview} setPreview={setPreview} statsBombId={statsBombId} setStatsBombId={setStatsBombId} footballDataToken={footballDataToken} setFootballDataToken={setFootballDataToken} footballDataMatchId={footballDataMatchId} setFootballDataMatchId={setFootballDataMatchId} act={act} onCreateScenario={createScenarioFromMatch} onLoadScenario={loadSavedScenario} onDeleteScenario={removeSavedScenario} />}
+          {page === 'analysis' && <MatchAnalysisPage matches={matches} />}
+          {page === 'team' && <Suspense fallback={<div className="page-loading"><span className="spinner" /><div><b>正在打开球队分析</b><small>载入分析模块与本地比赛索引</small></div></div>}><TeamAnalysisPage matches={matches} onCreateScenario={createScenarioFromMatch} /></Suspense>}
+          {page === 'players' && <PlayerProfiles scenario={scenario} selectedId={selectedId} setSelectedId={selectPlayer} setPage={setPage} />}
+          {page === 'tactics' && <TacticsEditor scenario={scenario} baseline={baseline} changeSummary={scenarioChanges} selected={selected} selectedId={selectedId} side={side} savedScenarios={savedScenarios} onTeamChange={selectTeam} onSelectPlayer={selectPlayer}
+            updatePlayer={updatePlayer} movePlayer={movePlayer} updateTeamTactics={updateTeamTactics} onRename={renameScenario} onApplyFormation={applyFormation} onChangePossession={changePossession} onMoveBall={moveStartingBall} onLoadScenario={loadSavedScenario} setPage={setPage} onReset={resetScenario}
+            onUndo={undoScenario} onRedo={redoScenario} canUndo={undoStackRef.current.length > 0} canRedo={redoStackRef.current.length > 0} historyVersion={historyVersion}
+            onSave={() => void saveCurrentScenario()} onContinuousEditStart={beginContinuousEdit} onContinuousEditEnd={endContinuousEdit} />}
+          {page === 'simulation' && <SimulationLab
+            scenario={scenario}
+            changeSummary={scenarioChanges}
+            setPage={setPage}
+            setScenario={setScenario}
+            comparison={comparison}
+            comparisonScenario={comparisonScenario}
+            comparisonChanges={comparisonChanges}
+            comparisonIsStale={comparisonIsStale}
+            running={running}
+            isBrowser={appInfo.platform === 'Browser'}
+            progress={simulationProgress}
+            runSimulation={runSimulation}
+            cancel={() => {
+              workerRef.current?.terminate()
+              workerRef.current = null
+              setRunning(false)
+              setSimulationProgress({ value: 0, phase: '已取消' })
+              setNotice({ kind: 'info', text: '推演已取消，上一轮结果仍然保留。' })
+            }}
+            replayActions={replayActions}
+            replayMode={replayMode}
+            setReplayMode={setReplayMode}
+            replayStep={replayStep}
+            setReplayStep={setReplayStep}
+            exportResult={(format) => comparison && act(() => window.footballApi.exportResult(format, comparison).then(result => ({ message: result.ok ? `已导出到 ${result.path}` : '已取消导出。' })))}
+          />}
+          {page === 'settings' && <Settings appInfo={appInfo} summary={summary} onBackup={() => act(() => window.footballApi.backupDatabase().then(result => ({ message: result.ok ? `备份已保存到 ${result.path}` : '已取消备份。' })))} />}
+        </section>
+      </main>
+      <GalleryChrome frogSignal={frogSignal} theme={theme} onToggleTheme={toggleTheme} />
+    </div>
+  )
 }
 
 function WorkflowGuide({ page, setPage, hasData, changes, hasResult }: { page: Page; setPage: (page: Page) => void; hasData: boolean; changes: ScenarioChangeSummary; hasResult: boolean }) {
@@ -286,8 +364,8 @@ function WorkflowGuide({ page, setPage, hasData, changes, hasResult }: { page: P
   </nav>
 }
 
-function DataCenter(props: { summary: DatabaseSummary; matches: StoredMatchSummary[]; preview: ImportPreview | null; setPreview: (value: ImportPreview | null) => void; statsBombId: string; setStatsBombId: (value: string) => void; footballDataToken: string; setFootballDataToken: (value: string) => void; footballDataMatchId: string; setFootballDataMatchId: (value: string) => void; act: (operation: () => Promise<{ message?: string; summary?: DatabaseSummary }>) => Promise<void>; onCreateScenario: (matchId: string) => Promise<void> }) {
-  const { summary, matches, preview, setPreview, act } = props
+function DataCenter(props: { summary: DatabaseSummary; matches: StoredMatchSummary[]; savedScenarios: TacticalScenario[]; preview: ImportPreview | null; setPreview: (value: ImportPreview | null) => void; statsBombId: string; setStatsBombId: (value: string) => void; footballDataToken: string; setFootballDataToken: (value: string) => void; footballDataMatchId: string; setFootballDataMatchId: (value: string) => void; act: (operation: () => Promise<{ message?: string; summary?: DatabaseSummary }>) => Promise<void>; onCreateScenario: (matchId: string) => Promise<void>; onLoadScenario: (saved: TacticalScenario) => void; onDeleteScenario: (saved: TacticalScenario) => Promise<void> }) {
+  const { summary, matches, savedScenarios, preview, setPreview, act } = props
   const importRequestRef = useRef(0)
   const importPendingRef = useRef(false)
   const [importPending, setImportPending] = useState(false)
@@ -307,33 +385,62 @@ function DataCenter(props: { summary: DatabaseSummary; matches: StoredMatchSumma
     }
   }
   return <div className="content-stack">
-    <div className="hero-grid"><section className="hero-panel"><div className="eyebrow">LOCAL DATA VAULT</div><h2>把比赛变成<br/><span>可推演的战术资产</span></h2><p>事件、360 空间快照、逐帧坐标和球员档案统一归一到 105 × 68 米球场。所有核心分析均在本地完成。</p><div className="hero-panel__actions"><button className="primary" disabled={importPending} onClick={chooseFile}>{importPending ? '正在选择 / 校验数据…' : '＋ 导入本地数据'}</button><button className="secondary" onClick={() => void act(() => window.footballApi.seedDemo())}>载入合成示例</button></div></section><div className="summary-grid"><MetricCard label="比赛" value={summary.matches.toLocaleString()} hint="本地数据库"/><MetricCard label="比赛事件" value={summary.events.toLocaleString()} hint="传球、射门、推进等"/><MetricCard label="空间快照" value={summary.frames.toLocaleString()} hint="观测或推断坐标，见比赛分析"/><MetricCard label="球员档案" value={summary.players.toLocaleString()} hint={`${summary.scenarios} 个已存方案`}/></div></div>
+    <div className="hero-grid"><section className="hero-panel"><div className="eyebrow">LOCAL DATA VAULT</div><h2>把比赛变成<br /><span>可推演的战术资产</span></h2><p>事件、360 空间快照、逐帧坐标和球员档案统一归一到 105 × 68 米球场。所有核心分析均在本地完成。</p><div className="hero-panel__actions"><button className="primary" disabled={importPending} onClick={chooseFile}>{importPending ? '正在选择 / 校验数据…' : '＋ 导入本地数据'}</button><button className="secondary" onClick={() => void act(() => window.footballApi.seedDemo())}>载入合成示例</button></div></section><div className="summary-grid"><MetricCard label="比赛" value={summary.matches.toLocaleString()} hint="本地数据库" /><MetricCard label="比赛事件" value={summary.events.toLocaleString()} hint="传球、射门、推进等" /><MetricCard label="空间快照" value={summary.frames.toLocaleString()} hint="观测或推断坐标，见比赛分析" /><MetricCard label="球员档案" value={summary.players.toLocaleString()} hint={`${summary.scenarios} 个已存方案`} /></div></div>
     {preview && <section className="panel preview-card" aria-busy={importPending}><div><span className={`format-badge ${preview.valid ? 'is-valid' : ''}`}>{preview.format}</span><h3>{preview.fileName}</h3><p>{preview.playerCount} 名球员 · {preview.eventCount} 个事件 · {preview.frameCount} 帧</p></div><div className="preview-card__warnings">{preview.warnings.map(item => <span key={item}>△ {item}</span>)}</div><div className="button-row"><button className="secondary" disabled={importPending} onClick={() => setPreview(null)}>取消</button><button className="primary" disabled={!preview.valid || importPending} onClick={() => void act(() => window.footballApi.commitImport(preview.token).then(result => { setPreview(null); return result }))}>确认导入</button></div></section>}
-    <div className="two-columns"><section className="panel"><div className="panel__head"><div><span className="eyebrow">OPEN PROVIDER</span><h3>StatsBomb Open Data</h3></div><span className="status-tag">无需密钥</span></div><p>输入开放数据仓库中的比赛 ID，下载事件、阵容和可用的 360 空间快照。</p><div className="inline-form"><input value={props.statsBombId} onChange={e => props.setStatsBombId(e.target.value)} placeholder="比赛 ID，例如 3890561"/><button className="primary" disabled={!props.statsBombId} onClick={() => void act(() => window.footballApi.importStatsBombOpen(props.statsBombId))}>下载并导入</button></div><small className="attribution">使用数据时须注明：Data supplied by StatsBomb Open Data</small></section>
-      <section className="panel"><div className="panel__head"><div><span className="eyebrow">METADATA PROVIDER</span><h3>football-data.org v4</h3></div><span className="status-tag status-tag--key">需要 Token</span></div><p>补充赛程、球队、比分、阵容和球员基础资料；不包含逐帧跑位。Token 的存储方式见设置。</p><div className="inline-form"><input type="password" value={props.footballDataToken} onChange={e => props.setFootballDataToken(e.target.value)} placeholder="API Token（仅用于数据源连接）"/><button className="secondary" disabled={!props.footballDataToken} onClick={() => void act(() => window.footballApi.saveFootballDataToken(props.footballDataToken))}>测试并使用</button></div><div className="inline-form inline-form--sub"><input value={props.footballDataMatchId} onChange={e => props.setFootballDataMatchId(e.target.value)} placeholder="比赛 ID"/><button className="primary" disabled={!props.footballDataMatchId} onClick={() => void act(() => window.footballApi.importFootballDataMatch(props.footballDataMatchId, props.footballDataToken))}>导入比赛</button></div></section></div>
+    <div className="two-columns"><section className="panel"><div className="panel__head"><div><span className="eyebrow">OPEN PROVIDER</span><h3>StatsBomb Open Data</h3></div><span className="status-tag">无需密钥</span></div><p>输入开放数据仓库中的比赛 ID，下载事件、阵容和可用的 360 空间快照。</p><div className="inline-form"><input value={props.statsBombId} onChange={e => props.setStatsBombId(e.target.value)} placeholder="比赛 ID，例如 3890561" /><button className="primary" disabled={!props.statsBombId} onClick={() => void act(() => window.footballApi.importStatsBombOpen(props.statsBombId))}>下载并导入</button></div><small className="attribution">使用数据时须注明：Data supplied by StatsBomb Open Data</small></section>
+      <section className="panel"><div className="panel__head"><div><span className="eyebrow">METADATA PROVIDER</span><h3>football-data.org v4</h3></div><span className="status-tag status-tag--key">需要 Token</span></div><p>补充赛程、球队、比分、阵容和球员基础资料；不包含逐帧跑位。Token 的存储方式见设置。</p><div className="inline-form"><input type="password" value={props.footballDataToken} onChange={e => props.setFootballDataToken(e.target.value)} placeholder="API Token（仅用于数据源连接）" /><button className="secondary" disabled={!props.footballDataToken} onClick={() => void act(() => window.footballApi.saveFootballDataToken(props.footballDataToken))}>测试并使用</button></div><div className="inline-form inline-form--sub"><input value={props.footballDataMatchId} onChange={e => props.setFootballDataMatchId(e.target.value)} placeholder="比赛 ID" /><button className="primary" disabled={!props.footballDataMatchId} onClick={() => void act(() => window.footballApi.importFootballDataMatch(props.footballDataMatchId, props.footballDataToken))}>导入比赛</button></div></section></div>
+    {savedScenarios.length > 0 && (
+      <section className="panel">
+        <div className="panel__head"><div><span className="eyebrow">SAVED SCENARIOS</span><h3>已存战术方案</h3></div><span>{savedScenarios.length} 个已存方案</span></div>
+        <div className="scenario-vault-list">
+          {savedScenarios.slice(0, 6).map(item => (
+            <div className="scenario-vault-item" key={item.id}>
+              <div>
+                <b>{item.name}</b>
+                <small>{item.possession === 'home' ? '主队持球' : '客队持球'} · {item.iterations.toLocaleString()} 回合 · 种子 {item.seed}</small>
+              </div>
+              <div className="button-row">
+                <button className="secondary" onClick={() => props.onLoadScenario(item)}>载入编辑</button>
+                <button className="danger" onClick={() => void props.onDeleteScenario(item)}>删除</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
     <section className="panel"><div className="panel__head"><div><span className="eyebrow">RECENT IMPORTS</span><h3>本地比赛库</h3></div><span>{matches.length} 场比赛</span></div>{matches.length ? <div className="match-table"><div className="match-row match-row--head"><span>比赛</span><span>赛事 / 赛季</span><span>数据覆盖</span><span>来源 / 操作</span></div>{matches.slice(0, 8).map(match => <div className="match-row" key={match.id}><strong>{match.homeTeam}<i>VS</i>{match.awayTeam}</strong><span>{match.competition}<small>{match.season}</small></span><span>{match.eventCount} 事件 · {match.frameCount} 帧</span><div className="match-actions"><span className="source-cell">{match.source}</span><button className="secondary" onClick={() => void props.onCreateScenario(match.id)}>生成校准方案</button></div></div>)}</div> : <div className="empty-state"><b>尚未导入比赛</b><p>载入合成示例或从开放数据开始。</p></div>}</section>
   </div>
 }
 
-function Quality({ label, value }: { label: string; value: number }) { return <div className="quality"><span>{label}<b>{value}%</b></span><div><i style={{ width: `${value}%` }}/></div></div> }
+function Quality({ label, value }: { label: string; value: number }) { return <div className="quality"><span>{label}<b>{value}%</b></span><div><i style={{ width: `${value}%` }} /></div></div> }
 
 function PlayerProfiles({ scenario, selectedId, setSelectedId, setPage }: { scenario: TacticalScenario; selectedId: string; setSelectedId: (id: string) => void; setPage: (page: Page) => void }) {
   const [query, setQuery] = useState('')
   const all = [...scenario.home, ...scenario.away], selected = all.find(player => player.playerId === selectedId) ?? all[0]
   const visible = all.filter(player => `${player.name} ${player.position} ${player.role}`.toLowerCase().includes(query.trim().toLowerCase()))
-  return <div className="players-layout"><section className="panel player-list"><div className="panel__head"><div><span className="eyebrow">SQUAD DATABASE</span><h3>球员档案</h3></div><span>{visible.length} / {all.length} 人</span></div><div className="player-search">⌕ <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索球员或位置"/></div>{visible.map(player => <button key={player.playerId} onClick={() => setSelectedId(player.playerId)} className={selected.playerId === player.playerId ? 'is-active' : ''}><span className={`mini-shirt mini-shirt--${player.side}`}>{player.shirtNumber}</span><div><strong>{player.name}</strong><small>{player.position} · {player.role}</small></div><em>{player.confidence === 'observed' ? '观测' : '模型'}</em></button>)}{!visible.length && <div className="empty-state"><b>没有匹配球员</b><p>尝试其他姓名或位置关键词。</p></div>}</section>
-    <section className="player-detail"><div className="profile-hero"><span className={`profile-number profile-number--${selected.side}`}>{selected.shirtNumber}</span><div><span className="eyebrow">PLAYER TACTICAL PROFILE</span><h2>{selected.name}</h2><p>{selected.position} · {selected.role} · {selected.duty}</p></div><button className="primary" onClick={() => setPage('tactics')}>编辑战术职责</button></div><div className="profile-grid"><section className="panel"><h3>技术与决策</h3>{(Object.entries(selected.attributes) as Array<[keyof PlayerTacticalProfile['attributes'], number]>).map(([key, value]) => <Quality key={key} label={attributeLabels[key]} value={value}/>)}</section><section className="panel"><h3>行为倾向</h3><div className="radar-placeholder"><div className="radar-ring radar-ring--1"/><div className="radar-ring radar-ring--2"/><div className="radar-shape" style={{ clipPath: `polygon(50% ${100-selected.passForward}%, ${selected.passRisk}% 33%, ${selected.shootTendency}% 82%, ${100-selected.pressIntensity}% 82%, ${100-selected.carryTendency}% 33%)` }}/><span>向前传球</span><span>冒险传球</span><span>射门</span><span>压迫</span><span>带球</span></div></section><section className="panel profile-role"><h3>当前职责</h3><dl><div><dt>职责</dt><dd>{selected.duty}</dd></div><div><dt>跑位</dt><dd>{selected.runPattern}</dd></div><div><dt>站位</dt><dd>{selected.anchor.x.toFixed(1)}, {selected.anchor.y.toFixed(1)}</dd></div><div><dt>历史样本</dt><dd>{selected.historicalSampleSize ?? 0}</dd></div><div><dt>数据置信度</dt><dd>{selected.confidence === 'observed' ? '观测' : selected.confidence === 'modelled-high' ? '模型 · 高' : '模型 · 低'}</dd></div></dl><p>历史样本不足时，属性采用位置先验平滑，不会伪装成真实观测。</p></section></div></section>
+  return <div className="players-layout"><section className="panel player-list"><div className="panel__head"><div><span className="eyebrow">SQUAD DATABASE</span><h3>球员档案</h3></div><span>{visible.length} / {all.length} 人</span></div><div className="player-search">⌕ <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索球员或位置" /></div>{visible.map(player => <button key={player.playerId} onClick={() => setSelectedId(player.playerId)} className={selected.playerId === player.playerId ? 'is-active' : ''}><span className={`mini-shirt mini-shirt--${player.side}`}>{player.shirtNumber}</span><div><strong>{player.name}</strong><small>{player.position} · {player.role}</small></div><em>{player.confidence === 'observed' ? '观测' : '模型'}</em></button>)}{!visible.length && <div className="empty-state"><b>没有匹配球员</b><p>尝试其他姓名或位置关键词。</p></div>}</section>
+    <section className="player-detail"><div className="profile-hero"><span className={`profile-number profile-number--${selected.side}`}>{selected.shirtNumber}</span><div><span className="eyebrow">PLAYER TACTICAL PROFILE</span><h2>{selected.name}</h2><p>{selected.position} · {selected.role} · {selected.duty}</p></div><button className="primary" onClick={() => setPage('tactics')}>编辑战术职责</button></div><div className="profile-grid"><section className="panel"><h3>技术与决策</h3>{(Object.entries(selected.attributes) as Array<[keyof PlayerTacticalProfile['attributes'], number]>).map(([key, value]) => <Quality key={key} label={attributeLabels[key]} value={value} />)}</section><section className="panel"><h3>行为倾向</h3><RadarChart ariaLabel={`${selected.name} 五维行为倾向雷达图`} axes={[
+      { label: '向前传球', value: selected.passForward },
+      { label: '传球冒险', value: selected.passRisk },
+      { label: '射门倾向', value: selected.shootTendency },
+      { label: '压迫强度', value: selected.pressIntensity },
+      { label: '带球倾向', value: selected.carryTendency },
+    ]} /></section><section className="panel profile-role"><h3>当前职责</h3><dl><div><dt>职责</dt><dd>{selected.duty}</dd></div><div><dt>跑位</dt><dd>{selected.runPattern}</dd></div><div><dt>站位</dt><dd>{selected.anchor.x.toFixed(1)}, {selected.anchor.y.toFixed(1)}</dd></div><div><dt>历史样本</dt><dd>{selected.historicalSampleSize ?? 0}</dd></div><div><dt>数据置信度</dt><dd>{selected.confidence === 'observed' ? '观测' : selected.confidence === 'modelled-high' ? '模型 · 高' : '模型 · 低'}</dd></div></dl><p>历史样本不足时，属性采用位置先验平滑，不会伪装成真实观测。</p></section></div></section>
   </div>
 }
 
-function TacticsEditor({ scenario, baseline, changeSummary, selected, selectedId, side, onTeamChange, onSelectPlayer, updatePlayer, movePlayer, updateTeamTactics, onRename, setPage, onReset, onUndo, onRedo, canUndo, canRedo, onSave, onContinuousEditStart, onContinuousEditEnd }: { scenario: TacticalScenario; baseline: TacticalScenario; changeSummary: ScenarioChangeSummary; selected: PlayerTacticalProfile; selectedId: string; side: TeamSide; onTeamChange: (side: TeamSide) => void; onSelectPlayer: (id: string) => void; updatePlayer: (changes: Partial<PlayerTacticalProfile>) => void; movePlayer: (id: string, point: Vec2) => void; updateTeamTactics: (key: 'homeTactics'|'awayTactics', field: string, value:number|string) => void; onRename: (name: string) => void; setPage: (page: Page) => void; onReset: () => void; onUndo: () => void; onRedo: () => void; canUndo: boolean; canRedo: boolean; historyVersion: number; onSave: () => void; onContinuousEditStart: () => void; onContinuousEditEnd: () => void }) {
+function TacticsEditor({ scenario, baseline, changeSummary, selected, selectedId, side, savedScenarios, onTeamChange, onSelectPlayer, updatePlayer, movePlayer, updateTeamTactics, onRename, onApplyFormation, onChangePossession, onMoveBall, onLoadScenario, setPage, onReset, onUndo, onRedo, canUndo, canRedo, onSave, onContinuousEditStart, onContinuousEditEnd }: { scenario: TacticalScenario; baseline: TacticalScenario; changeSummary: ScenarioChangeSummary; selected: PlayerTacticalProfile; selectedId: string; side: TeamSide; savedScenarios: TacticalScenario[]; onTeamChange: (side: TeamSide) => void; onSelectPlayer: (id: string) => void; updatePlayer: (changes: Partial<PlayerTacticalProfile>) => void; movePlayer: (id: string, point: Vec2) => void; updateTeamTactics: (key: 'homeTactics' | 'awayTactics', field: string, value: number | string) => void; onRename: (name: string) => void; onApplyFormation: (formation: FormationId) => void; onChangePossession: (side: TeamSide) => void; onMoveBall: (point: Vec2) => void; onLoadScenario: (saved: TacticalScenario) => void; setPage: (page: Page) => void; onReset: () => void; onUndo: () => void; onRedo: () => void; canUndo: boolean; canRedo: boolean; historyVersion: number; onSave: () => void; onContinuousEditStart: () => void; onContinuousEditEnd: () => void }) {
   const tacticsKey = side === 'home' ? 'homeTactics' : 'awayTactics', tactics = scenario[tacticsKey]
   const teamSlider = { onEditStart: onContinuousEditStart, onEditEnd: onContinuousEditEnd }
   const baselineSelected = [...baseline.home, ...baseline.away].find(player => player.playerId === selected.playerId)
-  return <div className="editor-layout"><section className="editor-main"><div className="editor-toolbar"><div className="segmented"><button className={side === 'home' ? 'is-active' : ''} onClick={() => onTeamChange('home')}>主队</button><button className={side === 'away' ? 'is-active' : ''} onClick={() => onTeamChange('away')}>客队</button></div><label>方案名称<input value={scenario.name} onFocus={onContinuousEditStart} onBlur={onContinuousEditEnd} onChange={e => onRename(e.target.value)}/></label><div className="editor-history" aria-label="编辑历史"><button className="secondary" disabled={!canUndo} onClick={onUndo}>撤销</button><button className="secondary" disabled={!canRedo} onClick={onRedo}>重做</button><button className="secondary" onClick={onReset}>恢复基准</button><button className="primary" onClick={onSave}>保存方案</button></div></div>
+  return <div className="editor-layout"><section className="editor-main"><div className="editor-toolbar"><div className="segmented"><button className={side === 'home' ? 'is-active' : ''} onClick={() => onTeamChange('home')}>主队</button><button className={side === 'away' ? 'is-active' : ''} onClick={() => onTeamChange('away')}>客队</button></div><label>方案名称<input value={scenario.name} onFocus={onContinuousEditStart} onBlur={onContinuousEditEnd} onChange={e => onRename(e.target.value)} /></label>{savedScenarios.length > 0 && <select aria-label="快速切换已存方案" value="" onChange={e => { const found = savedScenarios.find(s => s.id === e.target.value); if (found) onLoadScenario(found) }}><option value="">已存方案 ({savedScenarios.length})</option>{savedScenarios.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select>}<div className="editor-history" aria-label="编辑历史"><button className="secondary" disabled={!canUndo} onClick={onUndo}>撤销</button><button className="secondary" disabled={!canRedo} onClick={onRedo}>重做</button><button className="secondary" onClick={onReset}>恢复基准</button><button className="primary" onClick={onSave}>保存方案</button></div></div>
     <div className={`editor-change-summary ${changeSummary.total ? 'has-changes' : ''}`} role="status"><div><b>{changeSummary.total ? `已形成 ${changeSummary.total} 项可比较调整` : '当前方案与基准一致'}</b><span>{changeSummary.total ? `${changeSummary.playerCount} 名球员、${changeSummary.teamSettingCount} 项整体设置 · ${changeSummary.labels.join(' · ')}` : '选择球员修改职责、跑位或倾向，结果页才会显示战术差异。'}</span></div><button className="secondary" onClick={() => setPage('simulation')}>{changeSummary.total ? '运行对比推演' : '查看推演说明'} →</button></div>
-    {scenario.calibration && <div className="calibration-strip"><span>历史校准</span><b>{scenario.calibration.provider}</b><em>{scenario.calibration.matchCount ?? 1} 场 · {scenario.calibration.eventCount} 事件 · {scenario.calibration.frameCount} 空间帧 · {scenario.calibration.lowSamplePlayers} 名低样本球员</em></div>}<div className="pitch-wrap"><Pitch home={scenario.home} away={scenario.away} selectedId={selectedId} onSelect={onSelectPlayer} onMove={movePlayer} onMoveStart={onContinuousEditStart} onMoveEnd={onContinuousEditEnd}/><div className="drag-hint">拖动球员调整站位 · 点击球员编辑职责</div></div><section className="panel team-tactics"><div className="panel__head"><h3>整体战术</h3><span>{side === 'home' ? '主队' : '客队'}</span></div><div className="team-tactics__grid"><Slider label="阵型宽度" value={tactics.width} onChange={value => updateTeamTactics(tacticsKey, 'width', value)} {...teamSlider}/><Slider label="阵型纵深" value={tactics.depth} onChange={value => updateTeamTactics(tacticsKey, 'depth', value)} {...teamSlider}/><Slider label="防线高度" value={tactics.defensiveLine} onChange={value => updateTeamTactics(tacticsKey, 'defensiveLine', value)} {...teamSlider}/><Slider label="压迫强度" value={tactics.pressing} onChange={value => updateTeamTactics(tacticsKey, 'pressing', value)} {...teamSlider}/><Slider label="转换速度" value={tactics.transitionSpeed} onChange={value => updateTeamTactics(tacticsKey, 'transitionSpeed', value)} {...teamSlider}/><label className="select-field"><span>组织方式</span><select value={tactics.buildUp} onChange={e => updateTeamTactics(tacticsKey, 'buildUp', e.target.value)}><option>短传组织</option><option>混合推进</option><option>快速直接</option></select></label><label className="select-field"><span>进攻侧重</span><select value={tactics.focus} onChange={e => updateTeamTactics(tacticsKey, 'focus', e.target.value)}><option>均衡</option><option>左路</option><option>中路</option><option>右路</option></select></label></div></section></section>
-    <PlayerInspector selected={selected} baseline={baselineSelected} updatePlayer={updatePlayer} setPage={setPage} onContinuousEditStart={onContinuousEditStart} onContinuousEditEnd={onContinuousEditEnd}/></div>
+    <div className="pitch-controls">
+      <div className="pitch-controls__group"><span className="pitch-controls__label">阵型预设 ({side === 'home' ? '主队' : '客队'})</span>{(Object.keys(FORMATION_PRESETS) as FormationId[]).map(formation => <button type="button" key={formation} className="chip-btn" onClick={() => onApplyFormation(formation)}>{formation}</button>)}</div>
+      <div className="pitch-controls__group"><span className="pitch-controls__label">开球与持球</span><button type="button" className={`chip-btn ${scenario.possession === 'home' ? 'is-active' : ''}`} onClick={() => onChangePossession('home')}>主队攻 →</button><button type="button" className={`chip-btn ${scenario.possession === 'away' ? 'is-active' : ''}`} onClick={() => onChangePossession('away')}>← 客队攻</button>{STARTING_BALL_PRESETS.map(preset => <button type="button" key={preset.id} className="chip-btn" onClick={() => onMoveBall(startingBallForPreset(preset.id, scenario.possession))}>{preset.label}</button>)}</div>
+    </div>
+    {scenario.calibration && <div className="calibration-strip"><span>历史校准</span><b>{scenario.calibration.provider}</b><em>{scenario.calibration.matchCount ?? 1} 场 · {scenario.calibration.eventCount} 事件 · {scenario.calibration.frameCount} 空间帧 · {scenario.calibration.lowSamplePlayers} 名低样本球员</em></div>}<div className="pitch-wrap"><Pitch home={scenario.home} away={scenario.away} selectedId={selectedId} onSelect={onSelectPlayer} onMove={movePlayer} startingBall={scenario.startingBall} onMoveBall={onMoveBall} onMoveStart={onContinuousEditStart} onMoveEnd={onContinuousEditEnd} /><div className="drag-hint">拖动球员调整站位（支持方向键微调） · 拖动白色圆点设定起始球位置</div></div><section className="panel team-tactics"><div className="panel__head"><h3>整体战术</h3><span>{side === 'home' ? '主队' : '客队'}</span></div><div className="team-tactics__grid"><Slider label="阵型宽度" value={tactics.width} onChange={value => updateTeamTactics(tacticsKey, 'width', value)} {...teamSlider} /><Slider label="阵型纵深" value={tactics.depth} onChange={value => updateTeamTactics(tacticsKey, 'depth', value)} {...teamSlider} /><Slider label="防线高度" value={tactics.defensiveLine} onChange={value => updateTeamTactics(tacticsKey, 'defensiveLine', value)} {...teamSlider} /><Slider label="压迫强度" value={tactics.pressing} onChange={value => updateTeamTactics(tacticsKey, 'pressing', value)} {...teamSlider} /><Slider label="转换速度" value={tactics.transitionSpeed} onChange={value => updateTeamTactics(tacticsKey, 'transitionSpeed', value)} {...teamSlider} /><label className="select-field"><span>组织方式</span><select value={tactics.buildUp} onChange={e => updateTeamTactics(tacticsKey, 'buildUp', e.target.value)}><option>短传组织</option><option>混合推进</option><option>快速直接</option></select></label><label className="select-field"><span>进攻侧重</span><select value={tactics.focus} onChange={e => updateTeamTactics(tacticsKey, 'focus', e.target.value)}><option>均衡</option><option>左路</option><option>中路</option><option>右路</option></select></label></div></section></section>
+    <PlayerInspector selected={selected} baseline={baselineSelected} updatePlayer={updatePlayer} setPage={setPage} onContinuousEditStart={onContinuousEditStart} onContinuousEditEnd={onContinuousEditEnd} /></div>
 }
 
 const goalkeeperAttributeLabels: Record<keyof NonNullable<PlayerTacticalProfile['goalkeeping']>, string> = {
@@ -366,45 +473,152 @@ function PlayerInspector({ selected, baseline, updatePlayer, setPage, onContinuo
       <label className="select-field"><span>跑位模式</span><select value={selected.runPattern} onChange={event => updatePlayer({ runPattern: event.target.value as PlayerTacticalProfile['runPattern'] })}>{preset.runPatterns.map(pattern => <option key={pattern}>{pattern}</option>)}</select></label>
       {isGoalkeeper ? <>
         <div className="inspector__divider">核心指令</div>
-        <Slider label="出球风险" value={selected.passRisk} onChange={value => updatePlayer({ passRisk: value })} {...continuousEdit}/><Slider label="开球距离" value={selected.passDirectness} onChange={value => updatePlayer({ passDirectness: value })} {...continuousEdit}/><Slider label="出击倾向" value={goalkeeping.rushingOut} onChange={value => updateGoalkeeping('rushingOut', value)} {...continuousEdit}/>
+        <Slider label="出球风险" value={selected.passRisk} onChange={value => updatePlayer({ passRisk: value })} {...continuousEdit} /><Slider label="开球距离" value={selected.passDirectness} onChange={value => updatePlayer({ passDirectness: value })} {...continuousEdit} /><Slider label="出击倾向" value={goalkeeping.rushingOut} onChange={value => updateGoalkeeping('rushingOut', value)} {...continuousEdit} />
       </> : <>
         <div className="inspector__divider">核心倾向</div>
-        <Slider label="传球冒险" value={selected.passRisk} onChange={value => updatePlayer({ passRisk: value })} {...continuousEdit}/><Slider label="向前传球" value={selected.passForward} onChange={value => updatePlayer({ passForward: value })} {...continuousEdit}/><Slider label="带球倾向" value={selected.carryTendency} onChange={value => updatePlayer({ carryTendency: value })} {...continuousEdit}/><Slider label="射门倾向" value={selected.shootTendency} onChange={value => updatePlayer({ shootTendency: value })} {...continuousEdit}/><Slider label="压迫强度" value={selected.pressIntensity} onChange={value => updatePlayer({ pressIntensity: value })} {...continuousEdit}/>
+        <Slider label="传球冒险" value={selected.passRisk} onChange={value => updatePlayer({ passRisk: value })} {...continuousEdit} /><Slider label="向前传球" value={selected.passForward} onChange={value => updatePlayer({ passForward: value })} {...continuousEdit} /><Slider label="带球倾向" value={selected.carryTendency} onChange={value => updatePlayer({ carryTendency: value })} {...continuousEdit} /><Slider label="射门倾向" value={selected.shootTendency} onChange={value => updatePlayer({ shootTendency: value })} {...continuousEdit} /><Slider label="压迫强度" value={selected.pressIntensity} onChange={value => updatePlayer({ pressIntensity: value })} {...continuousEdit} />
       </>}
       <button className="advanced-toggle" aria-expanded={showAdvanced} onClick={() => setShowAdvanced(value => !value)}><span><b>专业参数</b><small>{isGoalkeeper ? '扑救、制空、基础能力' : '传球距离、盯人、技术属性'}</small></span>{showAdvanced ? '收起' : '展开'}</button>
       {showAdvanced && <div className="advanced-fields">{isGoalkeeper ? <>
         <div className="inspector__divider">门将专项</div>
-        {(Object.entries(goalkeeping) as Array<[keyof NonNullable<PlayerTacticalProfile['goalkeeping']>, number]>).filter(([key]) => key !== 'rushingOut').map(([key, value]) => <Slider key={key} label={goalkeeperAttributeLabels[key]} value={value} onChange={next => updateGoalkeeping(key, next)} {...continuousEdit}/>)}
-      </> : <><div className="inspector__divider">补充倾向</div><Slider label="传球距离" value={selected.passDirectness} onChange={value => updatePlayer({ passDirectness: value })} {...continuousEdit}/><Slider label="盯人职责" value={selected.marking} onChange={value => updatePlayer({ marking: value })} {...continuousEdit}/></>}
+        {(Object.entries(goalkeeping) as Array<[keyof NonNullable<PlayerTacticalProfile['goalkeeping']>, number]>).filter(([key]) => key !== 'rushingOut').map(([key, value]) => <Slider key={key} label={goalkeeperAttributeLabels[key]} value={value} onChange={next => updateGoalkeeping(key, next)} {...continuousEdit} />)}
+      </> : <><div className="inspector__divider">补充倾向</div><Slider label="传球距离" value={selected.passDirectness} onChange={value => updatePlayer({ passDirectness: value })} {...continuousEdit} /><Slider label="盯人职责" value={selected.marking} onChange={value => updatePlayer({ marking: value })} {...continuousEdit} /></>}
         <div className="inspector__divider">{isGoalkeeper ? '基础能力' : '技术与身体属性'}</div>
-        {baseAttributes.map(([key, value]) => <Slider key={key} label={attributeLabels[key]} value={value} onChange={next => updatePlayer({ attributes: { ...selected.attributes, [key]: next } })} {...continuousEdit}/>)}
+        {baseAttributes.map(([key, value]) => <Slider key={key} label={attributeLabels[key]} value={value} onChange={next => updatePlayer({ attributes: { ...selected.attributes, [key]: next } })} {...continuousEdit} />)}
       </div>}
     </div>
     <div className="inspector__footer"><button className="primary" onClick={() => setPage('simulation')}>进入推演实验室 →</button></div>
   </aside>
 }
 
-function SimulationLab({ scenario, changeSummary, setPage, setScenario, comparison, comparisonScenario, comparisonChanges, comparisonIsStale, running, isBrowser, progress, runSimulation, cancel, replayActions, replayMode, setReplayMode, replayStep, setReplayStep, exportResult }: { scenario: TacticalScenario; changeSummary: ScenarioChangeSummary; setPage: (page: Page) => void; setScenario: React.Dispatch<React.SetStateAction<TacticalScenario>>; comparison: SimulationComparison | null; comparisonScenario: TacticalScenario | null; comparisonChanges: ScenarioChangeSummary; comparisonIsStale: boolean; running: boolean; isBrowser: boolean; progress: { value: number; phase: string }; runSimulation: () => void; cancel: () => void; replayActions: SimulationAction[]; replayMode: 'success'|'failure'; setReplayMode: (mode:'success'|'failure') => void; replayStep: number; setReplayStep: (step:number) => void; exportResult: (format:'json'|'csv'|'pdf') => void }) {
-  const [resultView, setResultView] = useState<'overview' | 'replay' | 'method'>('overview')
-  useEffect(() => { if (comparison) setResultView('overview') }, [comparison])
+function SimulationLab({ scenario, changeSummary, setPage, setScenario, comparison, comparisonScenario, comparisonChanges, comparisonIsStale, running, isBrowser, progress, runSimulation, cancel, replayActions, replayMode, setReplayMode, replayStep, setReplayStep, exportResult }: { scenario: TacticalScenario; changeSummary: ScenarioChangeSummary; setPage: (page: Page) => void; setScenario: React.Dispatch<React.SetStateAction<TacticalScenario>>; comparison: SimulationComparison | null; comparisonScenario: TacticalScenario | null; comparisonChanges: ScenarioChangeSummary; comparisonIsStale: boolean; running: boolean; isBrowser: boolean; progress: { value: number; phase: string }; runSimulation: () => void; cancel: () => void; replayActions: SimulationAction[]; replayMode: 'success' | 'failure'; setReplayMode: (mode: 'success' | 'failure') => void; replayStep: number; setReplayStep: (step: number) => void; exportResult: (format: 'json' | 'csv' | 'pdf') => void }) {
+  const [resultView, setResultView] = useState<'overview' | 'network' | 'replay' | 'method'>('overview')
+  const [autoPlay, setAutoPlay] = useState(false)
+  const [heatmapTarget, setHeatmapTarget] = useState<string>('attackers')
+
+  useEffect(() => { if (comparison) { setResultView('overview'); setAutoPlay(false) } }, [comparison])
+  useEffect(() => { setAutoPlay(false) }, [replayMode, resultView])
+
+  const maxReplayStep = Math.max(0, replayActions.length - 1)
+  const safeReplayStep = Math.min(Math.max(0, replayStep), maxReplayStep)
+
+  useEffect(() => {
+    if (!autoPlay || resultView !== 'replay' || replayActions.length <= 1) return undefined
+    const timer = setInterval(() => {
+      setReplayStep(replayStep >= maxReplayStep ? 0 : replayStep + 1)
+    }, 950)
+    return () => clearInterval(timer)
+  }, [autoPlay, resultView, replayActions.length, replayStep, maxReplayStep])
+
   const metricRows = comparison ? presentComparisonMetrics(comparison) : []
   const verdict = comparison ? buildComparisonVerdict(comparison, comparisonChanges.total > 0) : null
   const replayScenario = comparisonScenario ?? scenario
-  const maxReplayStep = Math.max(0, replayActions.length - 1)
-  const safeReplayStep = Math.min(Math.max(0, replayStep), maxReplayStep)
+  const analytics = useMemo(() => comparison ? analyzeComparison(comparison, replayScenario) : null, [comparison, replayScenario])
   const activeAction = replayActions[safeReplayStep]
 
-  return <div className="content-stack"><section className="simulation-command"><div><span className="eyebrow">MONTE CARLO / POSSESSION ENGINE</span><h2>把战术调整，放进同一场实验。</h2><p>相同随机种子与样本量，对照职责、空间压力、技术属性和历史先验。先看取舍，再核查回合。</p></div><div className="run-controls"><label>推演次数<select disabled={running} value={scenario.iterations} onChange={e => setScenario(current => ({ ...current, iterations: Number(e.target.value) }))}><option value="300">300</option><option value="1200">1,200</option><option value="5000">5,000</option><option value="10000">10,000</option></select></label><label>随机种子<input disabled={running} type="number" step="1" value={scenario.seed} onChange={e => { const seed = e.target.valueAsNumber; if (Number.isSafeInteger(seed)) setScenario(current => ({ ...current, seed })) }}/></label>{running ? <button className="danger" onClick={cancel}>取消推演</button> : <button className="run-button" onClick={runSimulation}>运行对比推演</button>}</div></section>
+  const heatmapGrid = useMemo(() => {
+    if (!comparison) return null
+    const attackingIds = (replayScenario.possession === 'home' ? replayScenario.home : replayScenario.away).map(p => p.playerId)
+    const defendingIds = (replayScenario.possession === 'home' ? replayScenario.away : replayScenario.home).map(p => p.playerId)
+    const ids = heatmapTarget === 'attackers' ? attackingIds : heatmapTarget === 'defenders' ? defendingIds : [heatmapTarget]
+    return buildHeatmapGrid(comparison.modified.playerHeatmaps, ids)
+  }, [comparison, replayScenario, heatmapTarget])
+
+  return <div className="content-stack"><section className="simulation-command"><div><span className="eyebrow">MONTE CARLO / POSSESSION ENGINE</span><h2>把战术调整，放进同一场实验。</h2><p>相同随机种子与样本量，对照职责、空间压力、技术属性和历史先验。先看取舍，再核查回合。</p></div><div className="run-controls"><label>推演次数<select disabled={running} value={scenario.iterations} onChange={e => setScenario(current => ({ ...current, iterations: Number(e.target.value) }))}><option value="300">300</option><option value="1200">1,200</option><option value="5000">5,000</option><option value="10000">10,000</option></select></label><label>随机种子<input disabled={running} type="number" step="1" value={scenario.seed} onChange={e => { const seed = e.target.valueAsNumber; if (Number.isSafeInteger(seed)) setScenario(current => ({ ...current, seed })) }} /></label>{running ? <button className="danger" onClick={cancel}>取消推演</button> : <button className="run-button" onClick={runSimulation}>运行对比推演</button>}</div></section>
     <div className={`simulation-change-context ${changeSummary.total ? 'has-changes' : ''}`}><div><b>{changeSummary.total ? `将比较 ${changeSummary.total} 项战术调整` : '尚未检测到战术调整'}</b><span>{changeSummary.total ? `${changeSummary.playerCount} 名球员 · ${changeSummary.teamSettingCount} 项整体设置 · ${changeSummary.labels.join(' · ')}` : '直接运行可验证基准一致性，但不会产生有意义的战术差异。'}</span></div><button className="secondary" onClick={() => setPage('tactics')}>{changeSummary.total ? '检查修改' : '前往战术编辑器'}</button></div>
-    {running && <div className="running-panel"><span className="spinner"/><div><strong>{progress.phase} · {Math.round(progress.value * 100)}%</strong><p>界面保持响应，可随时取消。核心引擎未调用 AI。</p></div><div className="running-progress">{Math.round(progress.value * scenario.iterations * 2).toLocaleString()} / {(scenario.iterations * 2).toLocaleString()} 回合</div><div className="running-line"><i style={{ width: `${Math.max(1, progress.value * 100)}%` }}/></div></div>}
-    {!comparison && !running && <div className="empty-simulation"><div className="simulation-orbit"><span>▶</span></div><h3>{changeSummary.total ? '战术调整已准备好' : '先调整战术，结果会更有价值'}</h3><p>{changeSummary.total ? '运行后将优先展示结论摘要，再按需查看回放和模型说明。' : '你也可以直接运行一次基准校验；结果页会明确标注“无明显变化”。'}</p><div className="scenario-facts"><span>双方球员可编辑</span><span>{scenario.iterations.toLocaleString()} 次回合</span><span>固定种子 {scenario.seed}</span></div></div>}
-    {comparison && !running && <><div className="results-head"><div><span className="eyebrow">COMPARISON RESULT</span><h2>战术调整对比结果</h2></div><div className="button-row"><button className="secondary" onClick={() => exportResult('json')}>导出 JSON</button><button className="secondary" onClick={() => exportResult('csv')}>导出 CSV</button><button className="primary" onClick={() => exportResult('pdf')}>{isBrowser ? '打印 / 保存 PDF' : '导出 PDF 报告'}</button></div></div>
+    {running && <div className="running-panel"><span className="spinner" /><div><strong>{progress.phase} · {Math.round(progress.value * 100)}%</strong><p>界面保持响应，可随时取消。核心引擎未调用 AI。</p></div><div className="running-progress">{Math.round(progress.value * scenario.iterations * 2).toLocaleString()} / {(scenario.iterations * 2).toLocaleString()} 回合</div><div className="running-line"><i style={{ width: `${Math.max(1, progress.value * 100)}%` }} /></div></div>}
+    {!comparison && !running && <div className="empty-simulation"><div className="simulation-orbit"><span>▶</span></div><h3>{changeSummary.total ? '战术调整已准备好' : '先调整战术，结果会更有价值'}</h3><p>{changeSummary.total ? '运行后将优先展示结论摘要，再按需查看热区网络、回放和模型说明。' : '你也可以直接运行一次基准校验；结果页会明确标注“无明显变化”。'}</p><div className="scenario-facts"><span>双方球员可编辑</span><span>{scenario.iterations.toLocaleString()} 次回合</span><span>固定种子 {scenario.seed}</span></div></div>}
+    {comparison && !running && analytics && <><div className="results-head"><div><span className="eyebrow">COMPARISON RESULT</span><h2>战术调整对比结果</h2></div><div className="button-row"><button className="secondary" onClick={() => exportResult('json')}>导出 JSON</button><button className="secondary" onClick={() => exportResult('csv')}>导出 CSV</button><button className="primary" onClick={() => exportResult('pdf')}>{isBrowser ? '打印 / 保存 PDF' : '导出 PDF 报告'}</button></div></div>
       {comparisonIsStale && <div className="result-stale" role="status"><div><b>当前设置已在本次结果生成后发生变化</b><span>下面仍展示上一轮实验，回放与改动摘要均已锁定到当时的方案。重新运行后才会更新结果。</span></div><button className="primary" onClick={runSimulation}>按当前设置重新推演</button></div>}
-      <div className="result-tabs" role="tablist" aria-label="结果视图"><button role="tab" aria-selected={resultView === 'overview'} className={resultView === 'overview' ? 'is-active' : ''} onClick={() => setResultView('overview')}>结论摘要</button><button role="tab" aria-selected={resultView === 'replay'} className={resultView === 'replay' ? 'is-active' : ''} onClick={() => setResultView('replay')}>回合回放</button><button role="tab" aria-selected={resultView === 'method'} className={resultView === 'method' ? 'is-active' : ''} onClick={() => setResultView('method')}>模型与置信度</button></div>
+      <div className="result-tabs" role="tablist" aria-label="结果视图"><button role="tab" aria-selected={resultView === 'overview'} className={resultView === 'overview' ? 'is-active' : ''} onClick={() => setResultView('overview')}>结论摘要</button><button role="tab" aria-selected={resultView === 'network'} className={resultView === 'network' ? 'is-active' : ''} onClick={() => setResultView('network')}>热区与传球网络</button><button role="tab" aria-selected={resultView === 'replay'} className={resultView === 'replay' ? 'is-active' : ''} onClick={() => setResultView('replay')}>回合回放</button><button role="tab" aria-selected={resultView === 'method'} className={resultView === 'method' ? 'is-active' : ''} onClick={() => setResultView('method')}>模型与置信度</button></div>
       <p className="panel-footnote">差值按未舍入原值计算，可能与展示数值的直接相减略有不同。“无明显变化”为显示阈值判断，方向性结论不等同于统计显著性，请结合样本量与置信区间解读。</p>
-      {resultView === 'overview' && verdict && <div role="tabpanel" className="result-overview"><section className={`result-verdict result-verdict--${verdict.tone}`}><span>概率分析结论</span><div><h3>{verdict.title}</h3><p>{verdict.summary}</p><ul>{verdict.highlights.map(item => <li key={item}>{item}</li>)}</ul></div></section><div className="results-grid">{metricRows.map(metric => <ComparisonMetricCard key={metric.key} metric={metric}/>)}</div><div className="result-support-grid"><section className="panel"><span className="eyebrow">ATTACKING LANES</span><h3>修改方案的进攻通道</h3><Lane label="左路" value={comparison.modified.metrics.leftShare}/><Lane label="中路" value={comparison.modified.metrics.centreShare}/><Lane label="右路" value={comparison.modified.metrics.rightShare}/><p className="panel-footnote">占比描述进攻分布，不单独代表效率高低。</p></section><section className="panel"><span className="eyebrow">SCENARIO CHANGES</span><h3>本次比较包含什么</h3>{comparisonChanges.total ? <ul className="change-list"><li>{comparisonChanges.playerCount} 名球员发生职责、站位或倾向调整</li><li>{comparisonChanges.teamSettingCount} 项整体战术设置发生变化</li>{comparisonChanges.changedPlayerNames.slice(0, 5).map(name => <li key={name}>{name}</li>)}</ul> : <p className="quality-note">基准与修改方案没有参数差异，本次结果仅用于验证计算一致性。</p>}<button className="secondary" onClick={() => setPage('tactics')}>返回检查战术设置</button></section></div></div>}
-      {resultView === 'replay' && <div role="tabpanel" className="result-layout"><section className="panel replay-panel"><div className="panel__head"><div><h3>代表性回合回放</h3><span>虚线代表传球，轨迹为模型推断</span></div><div className="segmented segmented--small"><button className={replayMode==='success'?'is-active':''} aria-pressed={replayMode === 'success'} onClick={() => {setReplayMode('success');setReplayStep(0)}}>成功机会</button><button className={replayMode==='failure'?'is-active':''} aria-pressed={replayMode === 'failure'} onClick={() => {setReplayMode('failure');setReplayStep(0)}}>失去球权</button></div></div><Pitch home={replayScenario.home} away={replayScenario.away} actions={replayActions} step={safeReplayStep}/><div className="replay-controls"><button aria-label="上一步" onClick={() => setReplayStep(Math.max(0, safeReplayStep - 1))}>‹</button><input aria-label="回放步骤" type="range" min="0" max={maxReplayStep} value={safeReplayStep} onChange={e => setReplayStep(Number(e.target.value))}/><button aria-label="下一步" onClick={() => setReplayStep(Math.min(maxReplayStep, safeReplayStep + 1))}>›</button><span>{replayActions.length ? safeReplayStep + 1 : 0} / {replayActions.length}</span></div>{activeAction && <div className="action-caption"><b>{actionLabels[activeAction.kind]}</b>{activeAction.note}<span>动作成功概率 {percent(activeAction.probability)}</span></div>}</section><aside className="analysis-side"><section className="panel replay-help"><span className="eyebrow">HOW TO READ</span><h3>如何阅读回合</h3><ol><li>切换“成功机会”和“失去球权”观察两类典型路径。</li><li>逐步查看球员、目标和动作成功概率。</li><li>代表性回合用于解释机制，不代表出现频率最高。</li></ol></section></aside></div>}
-      {resultView === 'method' && <div role="tabpanel" className="method-grid"><section className="panel"><span className="eyebrow">MODEL NOTES</span><h3>数据与模型说明</h3>{comparison.modified.qualityNotes.map(note => <p className="model-note" key={note}>· {note}</p>)}</section><section className="panel"><span className="eyebrow">UNCERTAINTY</span><h3>95% 置信区间</h3><div className="confidence-table"><span>射门回合率<b>{percent(comparison.modified.confidenceInterval.shotRate[0])} – {percent(comparison.modified.confidenceInterval.shotRate[1])}</b></span><span>控球延续率<b>{percent(comparison.modified.confidenceInterval.retentionRate[0])} – {percent(comparison.modified.confidenceInterval.retentionRate[1])}</b></span><span>样本量<b>{comparison.modified.metrics.possessions.toLocaleString()} 回合</b></span><span>随机种子<b>{comparison.modified.seed}</b></span></div><p className="panel-footnote">区间越窄，估计越稳定；区间不等同于真实比赛结果保证。</p></section></div>}
+
+      {resultView === 'overview' && verdict && <div role="tabpanel" className="result-overview">
+        <section className={`result-verdict result-verdict--${verdict.tone}`}><span>概率分析结论</span><div><h3>{verdict.title}</h3><p>{verdict.summary}</p><ul>{verdict.highlights.map(item => <li key={item}>{item}</li>)}</ul></div></section>
+        <div className="results-grid">{metricRows.map(metric => <ComparisonMetricCard key={metric.key} metric={metric} />)}</div>
+        <div className="result-analytics-strip">
+          <div className="analytics-mini-card">
+            <span>SHOT QUALITY · 每次射门 xG</span>
+            <b>{analytics.xgPerShot.modified.toFixed(3)}</b>
+            <small>基准 {analytics.xgPerShot.baseline.toFixed(3)} · {analytics.xgPerShot.summary}</small>
+          </div>
+          <div className="analytics-mini-card">
+            <span>DIFF 95% CI · 差值稳定性</span>
+            <b>{analytics.diffConfidence.shotRateStable ? '射门率差值稳定' : '仍跨越零点'}</b>
+            <small>射门率差 95% 区间 [{(analytics.diffConfidence.shotRateDiffCi[0] * 100).toFixed(1)}, {(analytics.diffConfidence.shotRateDiffCi[1] * 100).toFixed(1)}] pp · {analytics.diffConfidence.label}</small>
+          </div>
+          <div className="analytics-mini-card">
+            <span>COACHING TAKEAWAYS</span>
+            <b>{analytics.recommendations.length} 条可操作建议</b>
+            <small>{analytics.recommendations[0]}</small>
+          </div>
+        </div>
+        <div className="result-support-grid">
+          <section className="panel">
+            <span className="eyebrow">ATTACKING LANES</span>
+            <h3>进攻通道对比（修改 vs 基准）</h3>
+            <div className="lane-compare-bars">
+              {analytics.laneComparison.map(item => (
+                <div className="lane-compare-row" key={item.key}>
+                  <span>{item.label}<b>{percent(item.modified)}（基准 {percent(item.baseline)} · {item.delta >= 0 ? '+' : ''}{(item.delta * 100).toFixed(1)}pp）</b></span>
+                  <div className="lane-compare-track">
+                    <i style={{ width: percent(item.modified) }} title={`修改 ${percent(item.modified)}`} />
+                    <i style={{ width: percent(item.baseline) }} title={`基准 ${percent(item.baseline)}`} />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="panel-footnote">上条为修改方案，下条为基准方案；占比描述进攻分布，不单独代表效率高低。</p>
+          </section>
+          <section className="panel">
+            <span className="eyebrow">SCENARIO CHANGES & NOTES</span>
+            <h3>变动摘要与复盘建议</h3>
+            {comparisonChanges.total ? <ul className="change-list"><li>{comparisonChanges.playerCount} 名球员发生职责、站位或倾向调整（{comparisonChanges.changedPlayerNames.slice(0, 4).join('、')}）</li><li>{comparisonChanges.teamSettingCount} 项整体战术设置发生变化</li>{analytics.recommendations.map(rec => <li key={rec}>{rec}</li>)}</ul> : <p className="quality-note">基准与修改方案没有参数差异，本次结果仅用于验证计算一致性。</p>}
+            <button className="secondary" onClick={() => setPage('tactics')}>返回检查战术设置</button>
+          </section>
+        </div>
+      </div>}
+
+      {resultView === 'network' && (
+        <div role="tabpanel" className="result-layout">
+          <section className="panel replay-panel">
+            <div className="panel__head">
+              <div><h3>热区分布与高频传球连接</h3><span>网格密度来自采样回合动态站位，箭头粗细对应传球频次</span></div>
+              <select aria-label="热区筛选对象" value={heatmapTarget} onChange={e => setHeatmapTarget(e.target.value)}>
+                <option value="attackers">进攻方整体热区</option>
+                <option value="defenders">防守方整体热区</option>
+                {[...replayScenario.home, ...replayScenario.away].map(p => (
+                  <option key={p.playerId} value={p.playerId}>{p.shirtNumber} {p.name}</option>
+                ))}
+              </select>
+            </div>
+            <Pitch
+              home={replayScenario.home}
+              away={replayScenario.away}
+              heatmapGrid={heatmapGrid}
+              passLinks={analytics.passNetworkDiff.map(link => ({ from: link.fromPoint, to: link.toPoint, count: link.modifiedCount, successRate: link.modifiedSuccessRate }))}
+            />
+          </section>
+          <aside className="analysis-side">
+            <section className="panel">
+              <span className="eyebrow">PASS NETWORK DELTA</span>
+              <h3>高频传球对比（vs 基准）</h3>
+              <div className="pass-network-list">
+                {analytics.passNetworkDiff.length ? analytics.passNetworkDiff.map(edge => (
+                  <div className="pass-network-item" key={`${edge.fromId}-${edge.toId}`}>
+                    <b>{edge.fromName} → {edge.toName}</b>
+                    <small>{edge.modifiedCount} 次 ({edge.countDelta >= 0 ? '+' : ''}{edge.countDelta})</small>
+                    <small>{percent(edge.modifiedSuccessRate)}</small>
+                  </div>
+                )) : <p className="panel-footnote">当前方案未产生传球样本。</p>}
+              </div>
+            </section>
+          </aside>
+        </div>
+      )}
+
+      {resultView === 'replay' && <div role="tabpanel" className="result-layout"><section className="panel replay-panel"><div className="panel__head"><div><h3>代表性回合回放</h3><span>虚线代表传球，实线带球，箭头标示方向</span></div><div className="button-row"><button type="button" className="chip-btn" disabled={replayActions.length <= 1} onClick={() => setAutoPlay(v => !v)}>{autoPlay ? '暂停' : '自动播放'}</button><div className="segmented segmented--small"><button className={replayMode === 'success' ? 'is-active' : ''} aria-pressed={replayMode === 'success'} onClick={() => { setReplayMode('success'); setReplayStep(0) }}>成功机会</button><button className={replayMode === 'failure' ? 'is-active' : ''} aria-pressed={replayMode === 'failure'} onClick={() => { setReplayMode('failure'); setReplayStep(0) }}>失去球权</button></div></div></div><Pitch home={replayScenario.home} away={replayScenario.away} actions={replayActions} step={safeReplayStep} /><div className="replay-controls"><button aria-label="上一步" onClick={() => { setAutoPlay(false); setReplayStep(Math.max(0, safeReplayStep - 1)) }}>‹</button><input aria-label="回放步骤" type="range" min="0" max={maxReplayStep} value={safeReplayStep} onChange={e => { setAutoPlay(false); setReplayStep(Number(e.target.value)) }} /><button aria-label="下一步" onClick={() => { setAutoPlay(false); setReplayStep(Math.min(maxReplayStep, safeReplayStep + 1)) }}>›</button><span>{replayActions.length ? safeReplayStep + 1 : 0} / {replayActions.length}</span></div>{activeAction && <div className="action-caption"><b>{actionLabels[activeAction.kind]}</b>{activeAction.note}<span>动作成功概率 {percent(activeAction.probability)}</span></div>}</section><aside className="analysis-side"><section className="panel replay-help"><span className="eyebrow">HOW TO READ</span><h3>如何阅读回合</h3><ol><li>切换“成功机会”和“失去球权”观察两类典型路径，或点击“自动播放”逐步演示。</li><li>逐步查看球员、目标和动作成功概率。</li><li>代表性回合用于解释机制，不代表出现频率最高。</li></ol></section></aside></div>}
+      {resultView === 'method' && <div role="tabpanel" className="method-grid"><section className="panel"><span className="eyebrow">MODEL NOTES</span><h3>数据与模型说明</h3>{comparison.modified.qualityNotes.map(note => <p className="model-note" key={note}>· {note}</p>)}</section><section className="panel"><span className="eyebrow">UNCERTAINTY</span><h3>95% 置信区间</h3><div className="confidence-table"><span>射门回合率<b>{percent(comparison.modified.confidenceInterval.shotRate[0])} – {percent(comparison.modified.confidenceInterval.shotRate[1])}</b></span><span>控球延续率<b>{percent(comparison.modified.confidenceInterval.retentionRate[0])} – {percent(comparison.modified.confidenceInterval.retentionRate[1])}</b></span><span>样本量<b>{comparison.modified.metrics.possessions.toLocaleString()} 回合</b></span><span>随机种子<b>{comparison.modified.seed}</b></span></div><p className="panel-footnote">区间越窄，估计越稳定；差值稳定性判断为双样本近似 95% 置信区间，不构成真实比赛结果保证。</p></section></div>}
     </>}
   </div>
 }
@@ -413,9 +627,8 @@ function ComparisonMetricCard({ metric }: { metric: ReturnType<typeof presentCom
   const symbol = metric.tone === 'positive' ? '↑' : metric.tone === 'negative' ? '↓' : '—'
   return <article className={`comparison-metric comparison-metric--${metric.tone}`} aria-label={`${metric.label}：修改方案 ${metric.modified}，基准 ${metric.baseline}，${metric.deltaText}`}><div className="comparison-metric__head"><span>{metric.label}</span><em>{symbol} {metric.deltaText}</em></div><strong>{metric.modified}</strong><small>基准 {metric.baseline}</small></article>
 }
-function Lane({label,value}:{label:string;value:number}) { return <div className="lane"><span>{label}<b>{percent(value)}</b></span><div><i style={{width:percent(value)}}/></div></div> }
 
-function Settings({ appInfo, summary, onBackup }: { appInfo: {version:string;databasePath:string;platform:string}; summary: DatabaseSummary; onBackup:()=>void }) {
+function Settings({ appInfo, summary, onBackup }: { appInfo: { version: string; databasePath: string; platform: string }; summary: DatabaseSummary; onBackup: () => void }) {
   const browser = appInfo.platform === 'Browser'
   return <div className="settings-grid">
     <section className="panel settings-section"><span className="eyebrow">APPLICATION / STORAGE</span><h2>{browser ? '浏览器工作台' : '桌面应用'}</h2><dl className="settings-list"><div><dt>版本</dt><dd>{appInfo.version}</dd></div><div><dt>平台</dt><dd>{browser ? '浏览器' : appInfo.platform}</dd></div><div><dt>数据位置</dt><dd title={appInfo.databasePath}>{appInfo.databasePath}</dd></div><div><dt>本地数据</dt><dd>{summary.matches} 场比赛 · {summary.events} 个事件</dd></div></dl><button className="secondary" onClick={onBackup}>{browser ? '下载数据备份' : '备份 SQLite 数据库'}</button>{browser && <p>备份可在数据中心重新导入，恢复比赛与战术方案。清理浏览器网站数据会删除本地数据库，换设备或浏览器不会自动同步。</p>}</section>

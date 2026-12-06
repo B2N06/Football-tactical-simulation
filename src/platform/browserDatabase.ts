@@ -15,6 +15,8 @@ export interface BrowserStore {
   getAllBundles(): Promise<CanonicalMatchBundle[]>
   getMatchBundle(id: string): Promise<CanonicalMatchBundle>
   saveScenario(scenario: TacticalScenario): Promise<void>
+  getAllScenarios(): Promise<TacticalScenario[]>
+  deleteScenario(id: string): Promise<void>
   backup(): Promise<BrowserBackup>
 }
 
@@ -160,6 +162,19 @@ export class BrowserDatabase implements BrowserStore {
   }
 
   async saveScenario(scenario: TacticalScenario): Promise<void> { await this.importData([], [scenario]) }
+
+  getAllScenarios(): Promise<TacticalScenario[]> { return this.readAll<TacticalScenario>('scenarios') }
+
+  async deleteScenario(id: string): Promise<void> {
+    const db = await this.open()
+    return new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction('scenarios', 'readwrite')
+      transaction.objectStore('scenarios').delete(id)
+      transaction.oncomplete = () => resolve()
+      transaction.onabort = () => reject(databaseError(transaction.error))
+      transaction.onerror = () => undefined
+    })
+  }
 
   async close(): Promise<void> {
     if (this.connection) (await this.connection).close()

@@ -97,6 +97,8 @@ export function createBrowserApi(options: BrowserApiOptions = {}): DesktopApi {
       } catch (error) { return { ok: false, message: error instanceof Error ? error.message : 'Token 验证失败。' } }
     },
     saveScenario: async scenario => { await store.saveScenario(scenario); return { ok: true } },
+    listScenarios: async () => (await store.getAllScenarios()).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+    deleteScenario: async id => { await store.deleteScenario(id); return { ok: true } },
     exportResult: async (format, comparison) => {
       if (format === 'pdf') {
         print(comparisonReportHtml(comparison))

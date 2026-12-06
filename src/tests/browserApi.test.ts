@@ -22,6 +22,7 @@ describe('浏览器应用桥接', () => {
     expect(await api.getTeamMatchBundles('demo-team-1', 'home')).toHaveLength(3)
     const scenario = createDemoScenario(); scenario.iterations = 5
     await api.saveScenario(scenario)
+    expect(await api.listScenarios?.()).toHaveLength(1)
     const result = simulateScenario(scenario)
     const comparison = { baseline: result, modified: result, deltas: { shotRate: 0, averageXg: 0, boxEntries: 0, retentionRate: 0, averageProgression: 0 } }
     await api.exportResult('json', comparison)
@@ -32,6 +33,8 @@ describe('浏览器应用桥接', () => {
     expect(download).toHaveBeenCalledTimes(2)
     expect(print).toHaveBeenCalledTimes(1)
     expect(await api.getDatabaseSummary()).toMatchObject({ matches: 3, scenarios: 1 })
+    await api.deleteScenario?.(scenario.id)
+    expect(await api.listScenarios?.()).toHaveLength(0)
     expect(await api.getAppInfo()).toMatchObject({ platform: 'Browser', version: '0.7.0' })
   })
 
