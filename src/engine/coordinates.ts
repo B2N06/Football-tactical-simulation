@@ -18,3 +18,7 @@ export function clamp(value: number, min: number, max: number): number {
 export function distance(a: Vec2, b: Vec2): number {
   return Math.hypot(a.x - b.x, a.y - b.y)
 }
+
+export function flipPoint(point: Vec2): Vec2 {
+  return { x: 105 - point.x, y: 68 - point.y }
+}

@@ -1,4 +1,6 @@
-import type { SimulationComparison } from '../types'
+import type { SimulationComparison, TacticalScenario } from '../types'
+import type { ComparisonAnalytics } from './resultAnalytics'
+import type { ScenarioChangeSummary } from './scenarioDiff'
 
 export type ResultTone = 'positive' | 'negative' | 'mixed' | 'neutral'
 
@@ -89,4 +91,46 @@ export function buildComparisonVerdict(comparison: SimulationComparison, hasScen
       : '多数达到显示阈值的指标朝不利方向变化。建议检查职责、站位与传球倾向是否造成空间或连接损失。'
 
   return { tone: toneValue, title, summary, highlights }
+}
+
+export function buildTacticalReportText({
+  comparison,
+  analytics,
+  verdict,
+  scenario,
+  changes,
+}: {
+  comparison: SimulationComparison
+  analytics: ComparisonAnalytics
+  verdict: ComparisonVerdict
+  scenario: TacticalScenario
+  changes: ScenarioChangeSummary
+}): string {
+  const metrics = presentComparisonMetrics(comparison)
+  const changeLine = changes.total
+    ? `${changes.playerCount} 名球员（${changes.changedPlayerNames.slice(0, 4).join('、') || '无'}） · ${changes.teamSettingCount} 项整体战术`
+    : '无参数变动（基准一致性校验）'
+  const laneParts = analytics.laneComparison.map(
+    item => `${item.label} ${percent(item.modified)}（基准 ${percent(item.baseline)}，${item.delta >= 0 ? '+' : ''}${(item.delta * 100).toFixed(1)} 个百分点）`,
+  )
+  const lines = [
+    `Mossnyx 足球战术推演复盘摘要 — ${scenario.name}`,
+    `持球方：${scenario.possession === 'home' ? '主队' : '客队'} ｜ 样本：${comparison.modified.metrics.possessions.toLocaleString()} × 2 回合 ｜ 随机种子：${comparison.modified.seed}`,
+    `改动范围：${changeLine}`,
+    `结论：${verdict.title}`,
+    ...(verdict.highlights.length ? [`核心变化：${verdict.highlights.join('；')}`] : []),
+    '',
+    '关键指标对比：',
+    ...metrics.map(m => `- ${m.label}：${m.modified}（基准 ${m.baseline}，${m.deltaText}）`),
+    '',
+    `单次射门质量：${analytics.xgPerShot.modified.toFixed(3)} xG/射门（基准 ${analytics.xgPerShot.baseline.toFixed(3)}，${analytics.xgPerShot.summary}）`,
+    `95% 差值稳定性：${analytics.diffConfidence.label}`,
+    `进攻通道分布：${laneParts.join(' ｜ ')}`,
+    '',
+    '教练复盘要点：',
+    ...analytics.recommendations.map((rec, idx) => `${idx + 1}. ${rec}`),
+    '',
+    '注：本地概率推演结果用于评估战术取舍，不等同于真实比赛结果保证。 · https://football.mossnyx.xyz/',
+  ]
+  return lines.join('\n')
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { TermTip } from './TermTip'
 import { buildTeamTacticalAnalysis } from '../engine/teamAnalysis'
 import type { CanonicalMatchBundle, StoredMatchSummary, TeamAnalysisMetrics, TeamTacticalAnalysis } from '../types'
 
@@ -17,8 +18,8 @@ function Benchmark({ label, value, opponent, format = 'number', lowerIsBetter = 
   </div>
 }
 
-function TeamMetric({ label, value, opponent, note, lowerIsBetter = false }: { label: string; value: string; opponent: string; note: string; lowerIsBetter?: boolean }) {
-  return <article className="team-metric"><span>{label}</span><strong>{value}</strong><small>{lowerIsBetter ? '越低越好 · ' : ''}对手 {opponent}</small><p>{note}</p></article>
+function TeamMetric({ label, value, opponent, note, lowerIsBetter = false, tip }: { label: string; value: string; opponent: string; note: string; lowerIsBetter?: boolean; tip?: React.ReactNode }) {
+  return <article className="team-metric"><div className="team-metric__head"><span>{label}</span>{tip}</div><strong>{value}</strong><small>{lowerIsBetter ? '越低越好 · ' : ''}对手 {opponent}</small><p>{note}</p></article>
 }
 
 function phaseItems(metrics: TeamAnalysisMetrics) {
@@ -88,7 +89,7 @@ export function TeamAnalysisPage({ matches, onCreateScenario }: { matches: Store
         <TeamMetric label="每场推进动作" value={analysis.metrics.progressiveActionsPerMatch.toFixed(1)} opponent={analysis.opponentMetrics.progressiveActionsPerMatch.toFixed(1)} note="向前 10 米或进入进攻三区"/>
         <TeamMetric label="进攻三区进入" value={analysis.metrics.finalThirdEntriesPerMatch.toFixed(1)} opponent={analysis.opponentMetrics.finalThirdEntriesPerMatch.toFixed(1)} note="传球与带球跨入前场"/>
         <TeamMetric label="每场禁区进入" value={analysis.metrics.boxEntriesPerMatch.toFixed(1)} opponent={analysis.opponentMetrics.boxEntriesPerMatch.toFixed(1)} note="从禁区外进入禁区"/>
-        <TeamMetric label="场地倾斜" value={percent(analysis.metrics.fieldTilt)} opponent={percent(analysis.opponentMetrics.fieldTilt)} note="双方进攻三区事件的相对占比"/>
+        <TeamMetric label="场地倾斜" value={percent(analysis.metrics.fieldTilt)} opponent={percent(analysis.opponentMetrics.fieldTilt)} note="双方进攻三区事件的相对占比" tip={<TermTip term="fieldTilt" align="right" />} />
         <TeamMetric label="每场球权损失" value={analysis.metrics.turnoversPerMatch.toFixed(1)} opponent={analysis.opponentMetrics.turnoversPerMatch.toFixed(1)} note="失败传带与明确丢失事件" lowerIsBetter/>
       </section>
 

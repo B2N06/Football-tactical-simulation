@@ -147,4 +147,23 @@ describe('比赛分析页面真实数据回归', () => {
     await act(async () => { request.resolve(bundle); await request.promise })
     expect(screen.queryByText('实际数据覆盖')).toBeNull()
   })
+
+  it('可叠加真实传球网络并在点击时间线事件后高亮球场轨迹', async () => {
+    const bundle = demoBundle('network-highlight')
+    bundle.events[0].recipientId = 'network-highlight-home-9'
+    bundle.events[0].outcome = 'success'
+    installApi(() => Promise.resolve(bundle))
+    const { container } = render(<MatchAnalysisPage matches={[summary(bundle)]} />)
+
+    await screen.findByText('实际数据覆盖')
+    const passToggle = screen.getByRole('button', { name: /叠加传球网络/ })
+    fireEvent.click(passToggle)
+    expect(container.querySelectorAll('.pitch-pass-link').length).toBeGreaterThan(0)
+
+    const eventButtons = container.querySelectorAll<HTMLButtonElement>('.event-item')
+    expect(eventButtons.length).toBe(4)
+    fireEvent.click(eventButtons[0])
+    expect(container.querySelector('.pitch-event-highlight')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '清除选中' })).toBeTruthy()
+  })
 })

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
+import { buildThemeRelayHref, resolveInitialTheme, stripThemeQuery, THEME_STORAGE_KEY, type AtlasTheme } from '../engine/themeRelay'
 
-export type AtlasTheme = 'paper' | 'ink'
+export { buildThemeRelayHref, THEME_STORAGE_KEY }
+export type { AtlasTheme }
 
 const WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'] as const
 
@@ -43,11 +45,23 @@ export function applyFootballTheme(mode: AtlasTheme): boolean {
 }
 
 export function readSavedTheme(): AtlasTheme {
-  try {
-    return window.localStorage?.getItem('mossnyx-theme') === 'ink' ? 'ink' : 'paper'
-  } catch {
-    return 'paper'
+  const storage = (() => {
+    try {
+      return window.localStorage ?? null
+    } catch {
+      return null
+    }
+  })()
+  const search = typeof window !== 'undefined' ? (window.location?.search ?? '') : ''
+  const { theme, shouldStripQuery } = resolveInitialTheme({ search, storage })
+  if (shouldStripQuery && typeof window !== 'undefined' && window.location?.href) {
+    try {
+      window.history?.replaceState?.(null, '', stripThemeQuery(window.location.href))
+    } catch {
+      /* ignore history access errors */
+    }
   }
+  return theme
 }
 
 export function CinemaSlate({ onTripleTrigger }: { onTripleTrigger: () => void }) {
@@ -114,13 +128,16 @@ export default function GalleryChrome({
   frogSignal = 0,
   theme,
   onToggleTheme,
+  scrollKey = '',
 }: {
   frogSignal?: number
   theme: AtlasTheme
   onToggleTheme: () => void
+  scrollKey?: string
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const particlesCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const progressBarRef = useRef<HTMLElement | null>(null)
   const cursorRef = useRef<HTMLDivElement | null>(null)
   const reticleRef = useRef<HTMLDivElement | null>(null)
   const tagRef = useRef<HTMLSpanElement | null>(null)
@@ -526,6 +543,56 @@ export default function GalleryChrome({
   }, [])
 
   useEffect(() => {
+    const bar = progressBarRef.current
+    if (!bar) return undefined
+    const reducedQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    let rafPending = false
+
+    const computeRatio = () => {
+      if (reducedQuery?.matches) return 0
+      const candidates = [
+        document.querySelector<HTMLElement>('.editor-main'),
+        document.querySelector<HTMLElement>('.page-content'),
+        document.scrollingElement as HTMLElement | null,
+      ]
+      for (const el of candidates) {
+        if (!el) continue
+        const span = el.scrollHeight - el.clientHeight
+        if (span > 1) {
+          return Math.min(1, Math.max(0, el.scrollTop / span))
+        }
+      }
+      const doc = document.documentElement
+      const scrollable = Math.max(0, doc.scrollHeight - window.innerHeight)
+      return scrollable > 1 ? Math.min(1, Math.max(0, window.scrollY / scrollable)) : 0
+    }
+
+    const update = () => {
+      rafPending = false
+      bar.style.transform = `scaleX(${computeRatio().toFixed(4)})`
+    }
+
+    const onScroll = () => {
+      if (rafPending) return
+      rafPending = true
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(update)
+      else update()
+    }
+
+    update()
+    document.addEventListener('scroll', onScroll, { passive: true, capture: true })
+    window.addEventListener('scroll', onScroll, { passive: true })
+    window.addEventListener('resize', onScroll)
+    reducedQuery?.addEventListener?.('change', update)
+    return () => {
+      document.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('scroll', onScroll)
+      window.removeEventListener('resize', onScroll)
+      reducedQuery?.removeEventListener?.('change', update)
+    }
+  }, [scrollKey])
+
+  useEffect(() => {
     const canvas = particlesCanvasRef.current
     if (!canvas || typeof canvas.getContext !== 'function' || typeof requestAnimationFrame !== 'function') return undefined
     const ctx = canvas.getContext('2d')
@@ -770,6 +837,7 @@ export default function GalleryChrome({
     <>
       <div className="cinema-matte cinema-matte-top" aria-hidden="true" />
       <div className="cinema-matte cinema-matte-bottom" aria-hidden="true" />
+      <div className="cinema-progress" id="cinema-progress" aria-hidden="true"><i ref={progressBarRef} /></div>
       <div className="film-grain-layer" aria-hidden="true" />
       <div className="frame-ticks" aria-hidden="true">
         <span className="tick tick-tl" />

@@ -27,11 +27,15 @@ function moveTowards(current: Vec2, target: Vec2, maximumDistance: number): Vec2
   return { x: current.x + (target.x - current.x) * ratio, y: current.y + (target.y - current.y) * ratio }
 }
 
+export function computeDefensiveBasePoint(player: PlayerTacticalProfile, tactics: TeamTactics, attackDirection: 1 | -1): Vec2 {
+  const lineShift = (tactics.defensiveLine - 50) * .18
+  return { x: player.anchor.x - attackDirection * lineShift, y: 34 + (player.anchor.y - 34) * (.72 + tactics.width / 180) }
+}
+
 function defensiveTarget(player: PlayerTacticalProfile, ball: Vec2, tactics: TeamTactics, attackDirection: 1 | -1, attackers: PlayerTacticalProfile[], attackerPositions: Map<string, Vec2>): Vec2 {
   const individualPress = (player.pressIntensity + tactics.pressing) / 200
-  const lineShift = (tactics.defensiveLine - 50) * .18
   const compactness = .08 + player.marking / 260 + individualPress * .12
-  const base = { x: player.anchor.x - attackDirection * lineShift, y: 34 + (player.anchor.y - 34) * (.72 + tactics.width / 180) }
+  const base = computeDefensiveBasePoint(player, tactics, attackDirection)
   if (isGoalkeeper(player)) {
     const goalkeeping = getGoalkeepingAttributes(player)
     const rushingWeight = .015 + goalkeeping.rushingOut / 100 * .075
@@ -72,20 +76,29 @@ function nearestPressure(point: Vec2, defenders: PlayerTacticalProfile[], positi
   )
 }
 
-function movementTarget(player: PlayerTacticalProfile, ball: Vec2, tactics: TeamTactics, random: SeededRandom, attackDirection: 1 | -1): Vec2 {
+export function computeBaseAttackRunPoint(player: PlayerTacticalProfile, ball: Vec2, tactics: TeamTactics, attackDirection: 1 | -1, freeYOffset = 0): Vec2 {
   const dutyAdvance = player.duty === '进攻' ? 9 : player.duty === '支援' ? 4 : 0
   const deltas: Record<PlayerTacticalProfile['runPattern'], Vec2> = {
     '保持位置': { x: 0, y: 0 }, '前插': { x: 12, y: 0 }, '回撤接应': { x: -7, y: (ball.y - player.anchor.y) * .25 },
     '套边': { x: 8, y: player.anchor.y < 34 ? -5 : 5 }, '内切': { x: 8, y: (34 - player.anchor.y) * .45 },
-    '自由跑位': { x: 5, y: (random.next() - .5) * 13 }
+    '自由跑位': { x: 5, y: freeYOffset }
   }
   const delta = deltas[player.runPattern]
   const widthScale = .62 + tactics.width / 130
   const depthAdvance = (tactics.depth - 50) * .12
   const directAdvance = tactics.buildUp === '快速直接' ? 4 : tactics.buildUp === '混合推进' ? 1.5 : 0
   return {
-    x: clamp(player.anchor.x + attackDirection * (delta.x + dutyAdvance + depthAdvance + directAdvance) + (random.next() - .5) * 4, 0, 104),
-    y: clamp(34 + (player.anchor.y + delta.y - 34) * widthScale + (random.next() - .5) * 4, 2, 66)
+    x: player.anchor.x + attackDirection * (delta.x + dutyAdvance + depthAdvance + directAdvance),
+    y: 34 + (player.anchor.y + delta.y - 34) * widthScale
+  }
+}
+
+function movementTarget(player: PlayerTacticalProfile, ball: Vec2, tactics: TeamTactics, random: SeededRandom, attackDirection: 1 | -1): Vec2 {
+  const freeYOffset = player.runPattern === '自由跑位' ? (random.next() - .5) * 13 : 0
+  const base = computeBaseAttackRunPoint(player, ball, tactics, attackDirection, freeYOffset)
+  return {
+    x: clamp(base.x + (random.next() - .5) * 4, 0, 104),
+    y: clamp(base.y + (random.next() - .5) * 4, 2, 66)
   }
 }
 
